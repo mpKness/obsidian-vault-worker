@@ -31,6 +31,10 @@ Obsidian (Android) ─┘
 | `list_versions(path, limit?)` | Saved earlier versions of a note, newest first |
 | `get_version(path, version)` | Read a saved version (`latest` works) |
 | `restore_version(path, version, if_match?)` | Put a saved version back; the replaced content is saved first |
+| `move_note(from, to, update_links?, overwrite?, if_match?, target_if_match?)` | Move a note and rewrite `[[links]]` to it |
+| `rename_note(path, new_name, …)` | Same as `move_note`, keeping the folder |
+| `promote_draft(path, to?, …)` | Move an approved draft out of `_Staging/` (to its drafted path by default) |
+| `delete_note(path, if_match?)` | Delete a note after saving it to history |
 
 ### Editing rules
 
@@ -49,6 +53,21 @@ Obsidian (Android) ─┘
   version to the `obsidian-vault-history` bucket as `<path>@<timestamp>`.
   `list_versions`, `get_version` and `restore_version` read and restore them.
   Edits made in Obsidian aren't versioned here.
+- **Moves and deletes.** `move_note`, `rename_note` and `promote_draft` refuse to
+  replace an existing note unless `overwrite: true` (optionally with
+  `target_if_match`), and refuse a destination that differs from an existing note
+  only in letter case, since phones and laptops would treat them as one file. The
+  replaced note and a copy of the moved note (under its old path) go to history, so
+  `restore_version` undoes either. `delete_note` saves the note to history before
+  deleting it. Without a `HISTORY` bucket, delete and overwrite-by-move are disabled.
+- **Link updates.** By default `move_note` and `rename_note` rewrite `[[wikilinks]]`
+  and `![[embeds]]` that pointed at the old path, resolving them the way Obsidian
+  does (relative path, full path, then file name preferring the same folder and the
+  shortest path). Headings, block refs, aliases and `.md` suffixes are kept, links in
+  code are left alone, and a bare `[[Name]]` stays bare when the new name is unique.
+  Each changed note is saved to history first. Markdown `[text](path.md)` links
+  aren't touched. A move checks up to 750 notes and rewrites up to 60; anything past
+  that is listed in the result.
 - **TODOs.** `complete_todo` matches an item's text exactly, then ignoring case,
   then as a substring, trying items that would actually change first. If the best
   match is still more than one item, nothing is written and the error lists them.
@@ -126,6 +145,11 @@ npx wrangler deploy
    with the same settings. Sync to pull everything down.
 5. Turn on automatic sync (on startup and every few minutes) on both devices.
 
+Moves and deletes made through the tools show up in R2 as a removed key (plus a
+new one for a move). Remotely Save treats a file that was synced before and is now
+gone from the bucket as deleted, so it removes the local copy on the next sync.
+Try one on a throwaway note first to confirm your sync settings do that.
+
 If the phone's sync fails with a network/CORS error, add this CORS policy to the
 bucket (R2 → obsidian-vault → Settings → CORS):
 
@@ -169,7 +193,8 @@ npm test
 
 Tests run inside the Workers runtime against local R2 buckets
 (`@cloudflare/vitest-plugin`). `test/markdown.test.ts` covers the section and
-frontmatter parser; `test/tools.test.ts` makes real MCP calls to every tool.
+frontmatter parser, `test/links.test.ts` the wikilink resolver used by moves, and
+`test/tools.test.ts` makes real MCP calls to every tool.
 
 ## Local testing by hand
 
