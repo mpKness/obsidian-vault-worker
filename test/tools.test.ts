@@ -3,6 +3,7 @@
 import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import SESSION_TEMPLATE from "./fixtures/Session.md.md?raw";
+import { Vault } from "../src/vault";
 
 const VAULT = (env as any).VAULT as R2Bucket;
 const HISTORY = (env as any).HISTORY as R2Bucket;
@@ -70,6 +71,10 @@ describe("tool registration", () => {
         "list_versions",
         "get_version",
         "restore_version",
+        "move_note",
+        "rename_note",
+        "promote_draft",
+        "delete_note",
       ]),
     );
   });
@@ -506,5 +511,156 @@ describe("list_versions / get_version / restore_version", () => {
   it("rejects unsafe paths", async () => {
     const res = await call("list_versions", { path: "../x.md" });
     expect(res.isError).toBe(true);
+  });
+});
+
+describe("move_note / rename_note", () => {
+  const NINA = `${ROOT}/NPC Wildcards/Nina.md`;
+
+  it("moves a note, rewrites links to it, and keeps a copy under the old path", async () => {
+    await put(NINA, "# Nina\n\nSee [[Nina#Stats]].\n");
+    await put(`${ROOT}/Session Notes/Session 3.md`, "Met [[Nina]] and [[NPC Wildcards/Nina|her]].\n\n```\n[[Nina]]\n```\n");
+    await put(`${ROOT}/Plots/Mill.md`, "No links here.\n");
+    const { data: before } = await call("get_note", { path: NINA });
+
+    const res = await call("move_note", { from: NINA, to: `${ROOT}/NPC Wildcards/Nina Blackwood.md`, if_match: before.etag });
+    expect(res.isError).toBe(false);
+    expect(res.data).toMatchObject({ from: NINA, to: `${ROOT}/NPC Wildcards/Nina Blackwood.md`, replaced_existing: false });
+    expect(await read(NINA)).toBeUndefined();
+    expect(await read(`${ROOT}/NPC Wildcards/Nina Blackwood.md`)).toBe("# Nina\n\nSee [[Nina Blackwood#Stats]].\n");
+    expect(await read(`${ROOT}/Session Notes/Session 3.md`)).toBe(
+      `Met [[Nina Blackwood]] and [[${ROOT}/NPC Wildcards/Nina Blackwood|her]].\n\n\`\`\`\n[[Nina]]\n\`\`\`\n`,
+    );
+    expect(res.data.links.updated).toEqual([
+      { path: `${ROOT}/NPC Wildcards/Nina Blackwood.md`, links: 1 },
+      { path: `${ROOT}/Session Notes/Session 3.md`, links: 2 },
+    ]);
+
+    // Undo: the old path has the original content in history, and so does the edited session note.
+    const old = await call("get_version", { path: NINA, version: "latest" });
+    expect(old.data.content).toBe("# Nina\n\nSee [[Nina#Stats]].\n");
+    expect((await call("list_versions", { path: `${ROOT}/Session Notes/Session 3.md` })).data.total).toBe(1);
+  });
+
+  it("can skip link updates", async () => {
+    await put("a.md", "x\n");
+    await put("b.md", "[[a]]\n");
+    const res = await call("move_note", { from: "a.md", to: "c.md", update_links: false });
+    expect(res.data.links).toMatch(/not updated/);
+    expect(await read("b.md")).toBe("[[a]]\n");
+  });
+
+  it("refuses to replace an existing note unless overwrite, and saves what it replaces", async () => {
+    await put("a.md", "new\n");
+    await put("b.md", "old\n");
+    const res = await call("move_note", { from: "a.md", to: "b.md" });
+    expect(res.data.error).toBe("conflict");
+    expect(res.data.message).toMatch(/already exists. Nothing was moved/);
+    expect(await read("a.md")).toBe("new\n");
+
+    const stale = await call("move_note", { from: "a.md", to: "b.md", overwrite: true, target_if_match: "0".repeat(32) });
+    expect(stale.data.error).toBe("conflict");
+    expect(await read("b.md")).toBe("old\n");
+
+    const ok = await call("move_note", { from: "a.md", to: "b.md", overwrite: true, target_if_match: res.data.current_etag });
+    expect(ok.data).toMatchObject({ replaced_existing: true });
+    expect(ok.data.replaced_version_saved_as).toMatch(/^b\.md@/);
+    expect(await read("b.md")).toBe("new\n");
+    expect(await read("a.md")).toBeUndefined();
+    expect((await call("get_version", { path: "b.md", version: "latest" })).data.content).toBe("old\n");
+  });
+
+  it("refuses a stale if_match, a letter-case clash and link-breaking names", async () => {
+    await put("a.md", "x\n");
+    await put("Folder/Nina.md", "y\n");
+    expect((await call("move_note", { from: "a.md", to: "b.md", if_match: "0".repeat(32) })).data.error).toBe("conflict");
+    expect((await call("move_note", { from: "a.md", to: "Folder/nina.md" })).text).toMatch(/only in letter case/);
+    expect((await call("move_note", { from: "a.md", to: "a#1.md" })).text).toMatch(/can't contain/);
+    expect((await call("move_note", { from: "a.md", to: "a.md" })).text).toMatch(/already at that path/);
+    expect((await call("move_note", { from: "missing.md", to: "b.md" })).text).toMatch(/not found/);
+    expect(await read("a.md")).toBe("x\n");
+  });
+
+  it("rename_note keeps the folder", async () => {
+    await put(`${ROOT}/Plots/Mill.md`, "x\n");
+    const res = await call("rename_note", { path: `${ROOT}/Plots/Mill.md`, new_name: "The Old Mill" });
+    expect(res.data.to).toBe(`${ROOT}/Plots/The Old Mill.md`);
+    expect(await read(`${ROOT}/Plots/The Old Mill.md`)).toBe("x\n");
+    expect((await call("rename_note", { path: `${ROOT}/Plots/The Old Mill.md`, new_name: "Elsewhere/Mill" })).text).toMatch(/move_note/);
+  });
+});
+
+describe("promote_draft", () => {
+  it("moves a draft to the path it was drafted for", async () => {
+    await call("draft_note", { path: "NPCs/New.md", content: "# New\n" });
+    const res = await call("promote_draft", { path: "NPCs/New.md" });
+    expect(res.data).toMatchObject({ from: "_Staging/NPCs/New.md", to: "NPCs/New.md" });
+    expect(await read("NPCs/New.md")).toBe("# New\n");
+    expect(await read("_Staging/NPCs/New.md")).toBeUndefined();
+  });
+
+  it("accepts the staging prefix and a custom destination, and refuses staging as the destination", async () => {
+    await put("_Staging/x.md", "x\n");
+    expect((await call("promote_draft", { path: "_Staging/x.md", to: "_Staging/y.md" })).text).toMatch(/outside _Staging/);
+    const res = await call("promote_draft", { path: "_Staging/x.md", to: `${ROOT}/Plots/X.md` });
+    expect(res.data.to).toBe(`${ROOT}/Plots/X.md`);
+  });
+
+  it("works when direct writes are limited to some folders, and only updates links it may write", async () => {
+    const vault = new Vault({
+      bucket: VAULT,
+      history: HISTORY,
+      prefix: "",
+      readAllow: [],
+      writeAllow: [`${ROOT}/NPC Wildcards`],
+      stagingPrefix: "_Staging",
+      maxFileBytes: 1 << 20,
+      campaignRoot: ROOT,
+      templatesDir: "Templates",
+    });
+    await put("_Staging/Nina.md", "x\n");
+    await put(`${ROOT}/NPC Wildcards/Bob.md`, "[[_Staging/Nina]]\n");
+    await put("Locked.md", "[[_Staging/Nina]]\n");
+    const res: any = await vault.promoteDraft("Nina.md", `${ROOT}/NPC Wildcards/Nina.md`, { updateLinks: true });
+    expect(res.links.updated).toEqual([{ path: `${ROOT}/NPC Wildcards/Bob.md`, links: 1 }]);
+    expect(res.links.not_updated_outside_write_folders).toEqual(["Locked.md"]);
+    expect(await read(`${ROOT}/NPC Wildcards/Bob.md`)).toBe(`[[${ROOT}/NPC Wildcards/Nina]]\n`);
+    await expect(vault.promoteDraft("Nina.md", "Elsewhere/Nina.md")).rejects.toThrow(/only allowed under/);
+  });
+});
+
+describe("delete_note", () => {
+  it("deletes after saving to history, and restore_version brings it back", async () => {
+    await put("d.md", "bye\n");
+    const { data } = await call("get_note", { path: "d.md" });
+    const res = await call("delete_note", { path: "d.md", if_match: data.etag });
+    expect(res.data).toMatchObject({ path: "d.md", deleted: true });
+    expect(res.data.saved_as).toMatch(/^d\.md@/);
+    expect(await read("d.md")).toBeUndefined();
+    await call("restore_version", { path: "d.md", version: "latest" });
+    expect(await read("d.md")).toBe("bye\n");
+  });
+
+  it("refuses a stale if_match and missing notes", async () => {
+    await put("d.md", "x\n");
+    expect((await call("delete_note", { path: "d.md", if_match: "0".repeat(32) })).data.error).toBe("conflict");
+    expect(await read("d.md")).toBe("x\n");
+    expect((await call("delete_note", { path: "nope.md" })).text).toMatch(/not found/);
+  });
+
+  it("refuses to delete without a history bucket", async () => {
+    const vault = new Vault({
+      bucket: VAULT,
+      prefix: "",
+      readAllow: [],
+      writeAllow: ["*"],
+      stagingPrefix: "_Staging",
+      maxFileBytes: 1 << 20,
+      campaignRoot: ROOT,
+      templatesDir: "Templates",
+    });
+    await put("d.md", "x\n");
+    await expect(vault.delete("d.md")).rejects.toThrow(/history isn't enabled/);
+    expect(await read("d.md")).toBe("x\n");
   });
 });
