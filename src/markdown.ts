@@ -79,20 +79,29 @@ export function contentLines(content: string): string[] {
   return lines;
 }
 
-export function headings(body: string[]): Heading[] {
-  const out: Heading[] = [];
+/** For each body line, whether it belongs to a ``` or ~~~ code fence (the fence lines included). */
+export function fenceMask(body: string[]): boolean[] {
+  const mask: boolean[] = [];
   let fence: { char: string; len: number } | null = null;
-  body.forEach((line, index) => {
+  for (const line of body) {
     if (fence) {
+      mask.push(true);
       const close = line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
       if (close && close[1][0] === fence.char && close[1].length >= fence.len) fence = null;
-      return;
+      continue;
     }
     const open = line.match(FENCE_OPEN);
-    if (open) {
-      fence = { char: open[1][0], len: open[1].length };
-      return;
-    }
+    if (open) fence = { char: open[1][0], len: open[1].length };
+    mask.push(!!open);
+  }
+  return mask;
+}
+
+export function headings(body: string[]): Heading[] {
+  const out: Heading[] = [];
+  const fenced = fenceMask(body);
+  body.forEach((line, index) => {
+    if (fenced[index]) return;
     const m = line.match(HEADING);
     if (!m) return;
     const text = (m[2] ?? "").replace(/[ \t]+#+$/, "").replace(/^#+$/, "").trim();
@@ -237,6 +246,142 @@ export function summarizeEdit(r: EditResult, max = 12): string {
     ls.length > max ? [...ls.slice(0, max).map((l) => sign + l), `${sign}… (${ls.length - max} more lines)`] : ls.map((l) => sign + l);
   const head = `@@ body line ${r.at}: -${r.removed.length} +${r.added.length} @@`;
   return [head, ...cap(r.removed, "-"), ...cap(r.added, "+")].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Reading parts of a note
+
+/** The `target` section's text, heading line included, without trailing blank lines. */
+export function sectionText(body: string[], target: string): { heading: Heading; text: string } {
+  const sec = findSection(body, target);
+  const lines = body.slice(sec.heading.index, sec.end);
+  while (lines.length > 1 && lines[lines.length - 1].trim() === "") lines.pop();
+  return { heading: sec.heading, text: lines.join("\n") + "\n" };
+}
+
+export interface OutlineEntry {
+  level: number;
+  text: string;
+  /** 1-based line number in the file (frontmatter included). */
+  line: number;
+  /** Lines from this heading to the end of its section, nested subsections included. */
+  section_lines: number;
+}
+
+/** Every heading with its file line number and section size. */
+export function outline(doc: Parsed): OutlineEntry[] {
+  const offset = doc.frontmatter === null ? 0 : doc.frontmatter.split("\n").length + 2 - (doc.frontmatter === "" ? 1 : 0);
+  const hs = headings(doc.body);
+  return hs.map((h, i) => {
+    const next = hs.slice(i + 1).find((n) => n.level <= h.level);
+    return { level: h.level, text: h.text, line: h.index + 1 + offset, section_lines: (next ? next.index : doc.body.length) - h.index };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Tasks (`- [ ] item` checkboxes)
+
+const TASK = /^(\s*)([-*+]|\d+[.)])[ \t]+\[(.)\][ \t]+(.*?)[ \t]*$/;
+
+export interface Task {
+  /** Index into the body. */
+  index: number;
+  indent: string;
+  marker: string;
+  /** Any checkbox character other than a space counts as done ([x], [-], [/], …). */
+  done: boolean;
+  text: string;
+}
+
+/** Checkbox items in body[from, to), skipping code fences. */
+export function tasks(body: string[], from = 0, to = body.length): Task[] {
+  const fenced = fenceMask(body);
+  const out: Task[] = [];
+  for (let i = from; i < to; i++) {
+    if (fenced[i]) continue;
+    const m = body[i].match(TASK);
+    if (m) out.push({ index: i, indent: m[1], marker: m[2], done: m[3] !== " ", text: m[4] });
+  }
+  return out;
+}
+
+function taskRange(body: string[], section?: string): { from: number; to: number; where: string } {
+  if (!section) return { from: 0, to: body.length, where: "the note" };
+  const sec = findSection(body, section);
+  return { from: sec.start, to: sec.end, where: `section "${section}"` };
+}
+
+function listTasks(ts: Task[], max = 40): string {
+  if (ts.length === 0) return "There are no checkbox items there.";
+  const shown = ts.slice(0, max).map((t) => `  [${t.done ? "x" : " "}] ${t.text}`);
+  return "Items:\n" + shown.join("\n") + (ts.length > max ? `\n  … (${ts.length - max} more)` : "");
+}
+
+export interface TaskEdit {
+  body: string[];
+  task: Task;
+  changed: boolean;
+}
+
+/**
+ * Check (`done` true) or uncheck one item. `item` matches the item text exactly,
+ * then case-insensitively, then as a case-insensitive substring. Items not
+ * already in the wanted state are tried first. If the best match is still more
+ * than one item, nothing changes and the error lists them.
+ */
+export function setTask(body: string[], item: string, done: boolean, section?: string): TaskEdit {
+  const want = item.trim();
+  if (!want) throw new MarkdownError("item is empty");
+  const range = taskRange(body, section);
+  const all = tasks(body, range.from, range.to);
+  const lower = want.toLowerCase();
+  const tiers = [
+    all.filter((t) => t.text === want),
+    all.filter((t) => t.text.toLowerCase() === lower),
+    all.filter((t) => t.text.toLowerCase().includes(lower)),
+  ];
+  // Prefer the closest match among items that would actually change; fall back to
+  // items already in the wanted state so the caller hears "already checked".
+  const pendingTiers = tiers.map((t) => t.filter((x) => x.done !== done));
+  const matches = pendingTiers.find((t) => t.length > 0) ?? tiers.find((t) => t.length > 0) ?? [];
+  if (matches.length === 0) throw new MarkdownError(`No checkbox item matching "${want}" in ${range.where}. ${listTasks(all)}`);
+  if (matches.length > 1) {
+    throw new MarkdownError(
+      `"${want}" matches ${matches.length} items in ${range.where}; nothing was changed. Use more of the item's text, or pass section. Matches:\n` +
+        matches.map((t) => `  line ${t.index + 1}: [${t.done ? "x" : " "}] ${t.text}`).join("\n"),
+    );
+  }
+  const task = matches[0];
+  if (task.done === done) return { body, task, changed: false };
+  const next = body.slice();
+  next[task.index] = body[task.index].replace(/\[(.)\]/, done ? "[x]" : "[ ]");
+  return { body: next, task: { ...task, done }, changed: true };
+}
+
+/**
+ * Add unchecked items after the last top-level checkbox item in the section
+ * (or note), keeping its indent and bullet. With no checkbox items there, they
+ * go at the end of the section (or note) as `- [ ]` items.
+ */
+export function addTasks(body: string[], items: string[], section?: string): EditResult {
+  const clean = items.map((i) => i.trim());
+  if (clean.length === 0 || clean.some((i) => i === "")) throw new MarkdownError("items must be non-empty");
+  if (clean.some((i) => /[\r\n]/.test(i))) throw new MarkdownError("each item must be a single line");
+
+  const range = taskRange(body, section);
+  const ts = tasks(body, range.from, range.to);
+  if (ts.length === 0) {
+    const lines = clean.map((i) => `- [ ] ${i}`).join("\n");
+    return section ? applyEdit(body, "append_section", lines, section) : applyEdit(body, "append", lines);
+  }
+  const minIndent = Math.min(...ts.map((t) => t.indent.length));
+  const last = ts.filter((t) => t.indent.length === minIndent).pop()!;
+  // Step past the last item's nested lines (subtasks, wrapped text).
+  let at = last.index + 1;
+  while (at < range.to && body[at].trim() !== "" && (body[at].match(/^\s*/)![0].length > minIndent)) at++;
+  const marker = /^\d/.test(last.marker) ? "-" : last.marker;
+  const added = clean.map((i) => `${last.indent}${marker} [ ] ${i}`);
+  return { body: [...body.slice(0, at), ...added, ...body.slice(at)], removed: [], added, at: at + 1 };
 }
 
 // ---------------------------------------------------------------------------

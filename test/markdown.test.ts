@@ -1,13 +1,18 @@
 import { describe, expect, it } from "vitest";
 import { parseDocument } from "yaml";
 import {
+  addTasks,
   applyEdit,
   findSection,
   headings,
+  outline,
   parse,
+  sectionText,
   serialize,
   setFrontmatterKey,
+  setTask,
   strayFrontmatter,
+  tasks,
 } from "../src/markdown";
 // Loaded as text by Vite.
 import SESSION_TEMPLATE from "./fixtures/Session.md.md?raw";
@@ -212,5 +217,116 @@ describe("frontmatter", () => {
     expect(strayFrontmatter(["", "# Nina", "", "---", "a: b", "---"])).toBeNull();
     expect(strayFrontmatter(["Note: one line of prose", "", "# T"])).toBeNull();
     expect(strayFrontmatter(["---", "", "Just a divider", "---"])).toBeNull();
+  });
+});
+
+describe("sectionText / outline", () => {
+  const note = "---\ntags: [a]\n---\n# Title\n\nintro\n\n## Log\n\none\n\n### Sub\n\ntwo\n\n## Next\n\n```\n# not a heading\n```\n";
+
+  it("returns a section with its heading and nested subsections", () => {
+    const { heading, text } = sectionText(parse(note).body, "Log");
+    expect(heading.level).toBe(2);
+    expect(text).toBe("## Log\n\none\n\n### Sub\n\ntwo\n");
+  });
+
+  it("errors with the heading list when the section is missing", () => {
+    expect(() => sectionText(parse(note).body, "Nope")).toThrow(/not found[\s\S]*## Log/);
+  });
+
+  it("lists headings with file line numbers and section sizes, ignoring code fences", () => {
+    const o = outline(parse(note));
+    expect(o.map((h) => [h.level, h.text, h.line])).toEqual([
+      [1, "Title", 4],
+      [2, "Log", 8],
+      [3, "Sub", 12],
+      [2, "Next", 16],
+    ]);
+    expect(o[0].section_lines).toBe(parse(note).body.length);
+    expect(o[1].section_lines).toBe(8);
+  });
+
+  it("counts lines correctly without frontmatter", () => {
+    expect(outline(parse("a\n# H\n"))[0].line).toBe(2);
+  });
+});
+
+describe("tasks", () => {
+  const todo = [
+    "# TODO",
+    "",
+    "## Prep",
+    "",
+    "- [ ] Print the map",
+    "- [x] Buy minis",
+    "  - [ ] paint the ghoul",
+    "    wrapped line",
+    "- [ ] Write Nina's lines",
+    "",
+    "Some prose after.",
+    "",
+    "## Later",
+    "",
+    "* [ ] Print the map",
+    "```",
+    "- [ ] fenced, ignored",
+    "```",
+  ];
+
+  it("finds checkbox items outside code fences", () => {
+    const ts = tasks(todo);
+    expect(ts.map((t) => t.text)).toEqual(["Print the map", "Buy minis", "paint the ghoul", "Write Nina's lines", "Print the map"]);
+    expect(ts[1].done).toBe(true);
+  });
+
+  it("checks an item by a case-insensitive fragment", () => {
+    const r = setTask(todo, "nina", true);
+    expect(r.changed).toBe(true);
+    expect(r.body[8]).toBe("- [x] Write Nina's lines");
+  });
+
+  it("refuses an ambiguous match and lists the candidates", () => {
+    expect(() => setTask(todo, "Print the map", true)).toThrow(/matches 2 items[\s\S]*line 5[\s\S]*line 15/);
+  });
+
+  it("narrows by section", () => {
+    const r = setTask(todo, "Print the map", true, "Later");
+    expect(r.body[14]).toBe("* [x] Print the map");
+    expect(r.body[4]).toBe("- [ ] Print the map");
+  });
+
+  it("prefers items not already in the wanted state", () => {
+    const body = ["- [x] Roll init", "- [ ] Roll init again"];
+    expect(setTask(body, "roll init", true).task.text).toBe("Roll init again");
+  });
+
+  it("reports no change for an item already checked, and unchecks", () => {
+    expect(setTask(todo, "Buy minis", true).changed).toBe(false);
+    expect(setTask(todo, "Buy minis", false).body[5]).toBe("- [ ] Buy minis");
+  });
+
+  it("lists the items when nothing matches", () => {
+    expect(() => setTask(todo, "dragon", true)).toThrow(/No checkbox item matching "dragon"[\s\S]*Buy minis/);
+  });
+
+  it("adds items after the last top-level item, past its nested lines", () => {
+    const r = addTasks(todo, ["Prep handouts", "Charge tablet"], "Prep");
+    expect(r.body.slice(8, 12)).toEqual(["- [ ] Write Nina's lines", "- [ ] Prep handouts", "- [ ] Charge tablet", ""]);
+    const nested = addTasks(["- [ ] a", "  - [ ] a1", "    more", "", "x"], ["b"]);
+    expect(nested.body).toEqual(["- [ ] a", "  - [ ] a1", "    more", "- [ ] b", "", "x"]);
+  });
+
+  it("keeps the bullet style", () => {
+    expect(addTasks(todo, ["Dice"], "Later").body[15]).toBe("* [ ] Dice");
+  });
+
+  it("appends a new list when the section has no items", () => {
+    const r = addTasks(["# A", "", "text", "", "# B"], ["x"], "A");
+    expect(r.body).toEqual(["# A", "", "text", "", "- [ ] x", "", "# B"]);
+    expect(addTasks([], ["x"]).body).toEqual(["- [ ] x"]);
+  });
+
+  it("rejects empty and multi-line items", () => {
+    expect(() => addTasks(todo, [" "])).toThrow(/non-empty/);
+    expect(() => addTasks(todo, ["a\nb"])).toThrow(/single line/);
   });
 });

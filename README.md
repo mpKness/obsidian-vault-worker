@@ -16,7 +16,8 @@ Obsidian (Android) ─┘
 | Tool | What it does |
 |------|--------------|
 | `list_notes(folder?)` | List notes, optionally under a folder |
-| `get_note(path)` | Read one note → `{path, etag, content}` |
+| `get_note(path, section?)` | Read one note → `{path, etag, content}`, or just one heading's section |
+| `get_note_outline(path)` | Frontmatter and headings (with line numbers and section sizes), no body |
 | `batch_get_notes(paths[≤50])` | Read up to 50 notes → `[{path, etag, content}]` |
 | `search_notes(q, folder?, limit?)` | Case-insensitive search over contents and file names |
 | `create_note(path, content, overwrite?, if_match?)` | Write a whole note. Create-only unless `overwrite` |
@@ -25,6 +26,11 @@ Obsidian (Android) ─┘
 | `set_frontmatter_key(path, key, value, if_match?)` | Set one frontmatter key (`null` deletes) |
 | `create_session_from_template(session_number, title?, date?)` | New session note from `Templates/Session.md.md` |
 | `get_campaign_state()` | Dashboard, TODO, newest session, PCs/plots/NPCs, and warnings in one call |
+| `complete_todo(item, done?, path?, section?, if_match?)` | Check (or uncheck) one `- [ ]` item, matched by its text; defaults to the campaign `TODO.md` |
+| `add_todo(items[], path?, section?, if_match?)` | Add unchecked items after the last item in a section |
+| `list_versions(path, limit?)` | Saved earlier versions of a note, newest first |
+| `get_version(path, version)` | Read a saved version (`latest` works) |
+| `restore_version(path, version, if_match?)` | Put a saved version back; the replaced content is saved first |
 
 ### Editing rules
 
@@ -39,8 +45,14 @@ Obsidian (Android) ─┘
   the write is refused and the error returns the current etag and content to
   merge into. Every write is also conditional on the version it read, enforced by
   R2, so two writers can't silently overwrite each other.
-- **History.** Every overwrite or edit saves the previous version to the
-  `obsidian-vault-history` bucket as `<path>@<timestamp>`.
+- **History.** Every overwrite or edit made through these tools saves the previous
+  version to the `obsidian-vault-history` bucket as `<path>@<timestamp>`.
+  `list_versions`, `get_version` and `restore_version` read and restore them.
+  Edits made in Obsidian aren't versioned here.
+- **TODOs.** `complete_todo` matches an item's text exactly, then ignoring case,
+  then as a substring, trying items that would actually change first. If the best
+  match is still more than one item, nothing is written and the error lists them.
+  Checkbox characters other than a space (`[x]`, `[-]`, `[/]`) count as done.
 
 ## Security
 

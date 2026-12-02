@@ -64,6 +64,12 @@ describe("tool registration", () => {
         "set_frontmatter_key",
         "create_session_from_template",
         "get_campaign_state",
+        "get_note_outline",
+        "complete_todo",
+        "add_todo",
+        "list_versions",
+        "get_version",
+        "restore_version",
       ]),
     );
   });
@@ -343,5 +349,162 @@ describe("get_campaign_state", () => {
     expect(isError).toBe(false);
     expect(data.latest_session).toBeNull();
     expect(data.warnings).toEqual(expect.arrayContaining([`${ROOT}/Dashboard.md not found`]));
+  });
+});
+
+describe("get_note section / get_note_outline", () => {
+  const note = "---\nstatus: draft\n---\n# S1\n\n## Recap\n\nold news\n\n## Log\n\n- one\n- two\n";
+
+  it("reads one section with the whole note's etag", async () => {
+    await put("s.md", note);
+    const full = await call("get_note", { path: "s.md" });
+    const sec = await call("get_note", { path: "s.md", section: "Log" });
+    expect(sec.data).toMatchObject({ path: "s.md", section: "Log", level: 2, content: "## Log\n\n- one\n- two\n" });
+    expect(sec.data.etag).toBe(full.data.etag);
+    const edit = await call("update_note", { path: "s.md", mode: "append_section", target: "Log", content: "- three", if_match: sec.data.etag });
+    expect(edit.isError).toBe(false);
+  });
+
+  it("errors on a missing section", async () => {
+    await put("s.md", note);
+    const res = await call("get_note", { path: "s.md", section: "Nope" });
+    expect(res.isError).toBe(true);
+    expect(res.text).toMatch(/s\.md: Heading "Nope" not found/);
+  });
+
+  it("returns frontmatter and headings without the body", async () => {
+    await put("s.md", note);
+    const res = await call("get_note_outline", { path: "s.md" });
+    expect(res.data).toMatchObject({ path: "s.md", lines: 13, frontmatter: { status: "draft" } });
+    expect(res.data.headings).toEqual([
+      { level: 1, text: "S1", line: 4, section_lines: 10 },
+      { level: 2, text: "Recap", line: 6, section_lines: 4 },
+      { level: 2, text: "Log", line: 10, section_lines: 4 },
+    ]);
+    expect(res.text).not.toContain("old news");
+  });
+});
+
+describe("complete_todo / add_todo", () => {
+  const todo = "# TODO\n\n## Prep\n\n- [ ] Print the map\n- [ ] Write Nina's lines\n\n## Later\n\n- [ ] Print the map\n";
+
+  it("checks an item in the campaign TODO by default", async () => {
+    await put(`${ROOT}/TODO.md`, todo);
+    const res = await call("complete_todo", { item: "nina" });
+    expect(res.data).toMatchObject({ path: `${ROOT}/TODO.md`, changed: true, item: "Write Nina's lines", done: true, line: 6 });
+    expect(await read(`${ROOT}/TODO.md`)).toContain("- [x] Write Nina's lines");
+    expect((await HISTORY.list()).objects).toHaveLength(1);
+  });
+
+  it("refuses an ambiguous item without writing", async () => {
+    await put(`${ROOT}/TODO.md`, todo);
+    const res = await call("complete_todo", { item: "print" });
+    expect(res.isError).toBe(true);
+    expect(res.text).toMatch(/matches 2 items/);
+    expect(await read(`${ROOT}/TODO.md`)).toBe(todo);
+  });
+
+  it("uses section, unchecks, and reports no-ops", async () => {
+    await put("t.md", todo);
+    await call("complete_todo", { path: "t.md", item: "Print the map", section: "Later" });
+    expect(await read("t.md")).toBe(todo.replace(/- \[ \] Print the map\n$/, "- [x] Print the map\n"));
+    const again = await call("complete_todo", { path: "t.md", item: "Print the map", section: "Later" });
+    expect(again.data).toMatchObject({ changed: false, note: "already checked" });
+    const undo = await call("complete_todo", { path: "t.md", item: "Print the map", section: "Later", done: false });
+    expect(undo.data.changed).toBe(true);
+    expect(await read("t.md")).toBe(todo);
+  });
+
+  it("honours if_match", async () => {
+    await put("t.md", todo);
+    const res = await call("complete_todo", { path: "t.md", item: "nina", if_match: "0".repeat(32) });
+    expect(res.isError).toBe(true);
+    expect(res.data.error).toBe("conflict");
+  });
+
+  it("adds items after the section's last item", async () => {
+    await put(`${ROOT}/TODO.md`, todo);
+    const res = await call("add_todo", { items: ["Charge tablet", "Snacks"], section: "Prep" });
+    expect(res.data.changed).toBe(true);
+    expect(res.data.diff).toContain("+- [ ] Snacks");
+    expect(await read(`${ROOT}/TODO.md`)).toBe(
+      "# TODO\n\n## Prep\n\n- [ ] Print the map\n- [ ] Write Nina's lines\n- [ ] Charge tablet\n- [ ] Snacks\n\n## Later\n\n- [ ] Print the map\n",
+    );
+  });
+
+  it("errors when the TODO note doesn't exist", async () => {
+    const res = await call("add_todo", { items: ["x"] });
+    expect(res.isError).toBe(true);
+    expect(res.text).toMatch(/not found/);
+  });
+});
+
+describe("list_versions / get_version / restore_version", () => {
+  async function makeHistory() {
+    await put("h.md", "v1\n");
+    await call("update_note", { path: "h.md", mode: "append", content: "v2" });
+    await new Promise((r) => setTimeout(r, 5));
+    await call("update_note", { path: "h.md", mode: "append", content: "v3" });
+  }
+
+  it("lists versions newest first", async () => {
+    await makeHistory();
+    const res = await call("list_versions", { path: "h.md" });
+    expect(res.data.total).toBe(2);
+    expect(res.data.versions).toHaveLength(2);
+    expect(res.data.versions[0].version > res.data.versions[1].version).toBe(true);
+    expect(res.data.versions[0].saved_at).toMatch(/^\d{4}-\d\d-\d\dT/);
+    const one = await call("list_versions", { path: "h.md", limit: 1 });
+    expect(one.data).toMatchObject({ total: 2 });
+    expect(one.data.versions).toHaveLength(1);
+  });
+
+  it("doesn't mix up notes whose names share a prefix", async () => {
+    await makeHistory();
+    await put("h.md.md", "x\n");
+    await call("update_note", { path: "h.md.md", mode: "append", content: "y" });
+    expect((await call("list_versions", { path: "h.md" })).data.total).toBe(2);
+    expect((await call("list_versions", { path: "h.md.md" })).data.total).toBe(1);
+  });
+
+  it("reads a version by id or 'latest'", async () => {
+    await makeHistory();
+    const { data } = await call("list_versions", { path: "h.md" });
+    const oldest = await call("get_version", { path: "h.md", version: data.versions[1].version });
+    expect(oldest.data.content).toBe("v1\n");
+    const latest = await call("get_version", { path: "h.md", version: "latest" });
+    expect(latest.data).toMatchObject({ version: data.versions[0].version, content: "v1\n\nv2\n" });
+    const missing = await call("get_version", { path: "h.md", version: "2001-01-01T00:00:00.000Z" });
+    expect(missing.isError).toBe(true);
+    expect(missing.text).toMatch(/list_versions/);
+  });
+
+  it("restores a version and saves the replaced content", async () => {
+    await makeHistory();
+    const { data } = await call("list_versions", { path: "h.md" });
+    const cur = await call("get_note", { path: "h.md" });
+    const res = await call("restore_version", { path: "h.md", version: data.versions[1].version, if_match: cur.data.etag });
+    expect(res.data).toMatchObject({ changed: true, restored_from: data.versions[1].version });
+    expect(await read("h.md")).toBe("v1\n");
+    const after = await call("get_version", { path: "h.md", version: "latest" });
+    expect(after.data.content).toBe("v1\n\nv2\n\nv3\n");
+    const noop = await call("restore_version", { path: "h.md", version: data.versions[1].version });
+    expect(noop.data.changed).toBe(false);
+  });
+
+  it("refuses a stale if_match and recreates deleted notes", async () => {
+    await makeHistory();
+    const stale = await call("restore_version", { path: "h.md", version: "latest", if_match: "0".repeat(32) });
+    expect(stale.data.error).toBe("conflict");
+    expect(await read("h.md")).toBe("v1\n\nv2\n\nv3\n");
+    await VAULT.delete("h.md");
+    const back = await call("restore_version", { path: "h.md", version: "latest" });
+    expect(back.data).toMatchObject({ created: true, changed: true });
+    expect(await read("h.md")).toBe("v1\n\nv2\n");
+  });
+
+  it("rejects unsafe paths", async () => {
+    const res = await call("list_versions", { path: "../x.md" });
+    expect(res.isError).toBe(true);
   });
 });

@@ -50,7 +50,7 @@ export interface ServerOptions {
 export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
   const { writeAllow, stagingPrefix, campaignRoot, templatesDir } = opts;
   const server = new McpServer(
-    { name: "obsidian-vault", version: "2.1.0" },
+    { name: "obsidian-vault", version: "2.2.0" },
     {
       instructions:
         "Tools for Michael's Obsidian vault of tabletop RPG notes (Savage Worlds campaign under '" +
@@ -60,6 +60,8 @@ export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
         "/NPC Wildcards/Nina.md'). Start campaign work with get_campaign_state. " +
         "Edit workflow: read with get_note (it returns an etag), then edit with update_note or set_frontmatter_key passing if_match=<etag>. " +
         "Prefer update_note over rewriting whole notes. On a conflict error, merge into the returned current content and retry with the new etag. " +
+        "For long notes, call get_note_outline first and read just the section you need with get_note's section. " +
+        "Use complete_todo/add_todo for checkbox lists. Every overwrite is saved to history: list_versions, get_version and restore_version undo mistakes. " +
         `create_note writes directly (allowed under: ${writeAllow.length ? writeAllow.join(", ") : "nowhere"}); draft_note writes to ${stagingPrefix}/ for review.`,
     },
   );
@@ -83,11 +85,29 @@ export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
   server.registerTool(
     "get_note",
     {
-      description: "Read one note. Returns {path, etag, content}. Pass the etag as if_match when you edit the note.",
-      inputSchema: z.object({ path: z.string().describe("Vault-relative path, e.g. 'Degrees of Horror/Dashboard.md'.") }),
+      description:
+        "Read one note. Returns {path, etag, content}. Pass the etag as if_match when you edit the note. " +
+        "With `section`, returns only that heading's section (heading line and nested subsections included) as {path, etag, section, level, content}; " +
+        "the etag is still the whole note's, so it works as if_match for update_note. Use get_note_outline to see the headings first.",
+      inputSchema: z.object({
+        path: z.string().describe("Vault-relative path, e.g. 'Degrees of Horror/Dashboard.md'."),
+        section: z.string().optional().describe("Heading text to read just that section, e.g. 'Session Log' (add #'s to pick a level)."),
+      }),
       annotations: { readOnlyHint: true },
     },
-    async ({ path }) => run(() => vault.get(path)),
+    async ({ path, section }) => run(() => (section ? vault.getSection(path, section) : vault.get(path))),
+  );
+
+  server.registerTool(
+    "get_note_outline",
+    {
+      description:
+        "A note's shape without its body: {path, etag, bytes, lines, frontmatter, headings: [{level, text, line, section_lines}]}. " +
+        "Cheap way to find the section to read (get_note with section) or edit (update_note) in a long note.",
+      inputSchema: z.object({ path: z.string().describe("Vault-relative path.") }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ path }) => run(() => vault.outline(path)),
   );
 
   server.registerTool(
@@ -217,6 +237,90 @@ export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
       annotations: { readOnlyHint: true },
     },
     async () => run(() => vault.campaignState()),
+  );
+
+  server.registerTool(
+    "complete_todo",
+    {
+      description:
+        `Check off (or, with done: false, uncheck) one '- [ ]' item. Defaults to ${campaignRoot}/TODO.md. ` +
+        "`item` matches the item's text exactly, then ignoring case, then as a substring, so a distinctive fragment is enough. " +
+        "Unchecked items are matched first (checked ones when unchecking). If the best match is more than one item, nothing is written and the error lists the matches. " +
+        "Pass `section` to look only under one heading. Returns {path, etag, changed, item, done, line}.",
+      inputSchema: z.object({
+        item: z.string().min(1).describe("The item's text, or a distinctive part of it."),
+        done: z.boolean().optional().describe("true (default) checks it; false unchecks it."),
+        path: z.string().optional().describe(`Note with the checklist. Default '${campaignRoot}/TODO.md'.`),
+        section: z.string().optional().describe("Only look under this heading."),
+        if_match: IF_MATCH,
+      }),
+      annotations: { destructiveHint: false, idempotentHint: true },
+    },
+    async ({ item, done, path, section, if_match }) => run(() => vault.setTodo({ item, done, path, section, ifMatch: if_match })),
+  );
+
+  server.registerTool(
+    "add_todo",
+    {
+      description:
+        `Add one or more unchecked '- [ ]' items. Defaults to ${campaignRoot}/TODO.md. ` +
+        "They go right after the last checkbox item in `section` (or the whole note), matching its indent and bullet; " +
+        "if there are no checkbox items there yet, they go at the end of the section (or note). " +
+        SECTION_RULES +
+        " Returns {path, etag, changed, diff}.",
+      inputSchema: z.object({
+        items: z.array(z.string().min(1)).min(1).max(50).describe("Item texts, one line each, without the '- [ ]'."),
+        path: z.string().optional().describe(`Note with the checklist. Default '${campaignRoot}/TODO.md'.`),
+        section: z.string().optional().describe("Heading to add under, e.g. 'Prep'."),
+        if_match: IF_MATCH,
+      }),
+      annotations: { destructiveHint: false },
+    },
+    async ({ items, path, section, if_match }) => run(() => vault.addTodo({ items, path, section, ifMatch: if_match })),
+  );
+
+  server.registerTool(
+    "list_versions",
+    {
+      description:
+        "List the saved earlier versions of a note, newest first. A version is saved every time a tool overwrites or edits the note " +
+        "(not for edits made in Obsidian). Returns {path, total, versions: [{version, saved_at, bytes}]}; `version` is the timestamp it was replaced at.",
+      inputSchema: z.object({
+        path: z.string().describe("Vault-relative path. Works for notes that have since been deleted too."),
+        limit: z.number().int().min(1).max(100).optional().describe("Max versions to return (default 20)."),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ path, limit }) => run(() => vault.listVersions(path, limit ?? 20)),
+  );
+
+  server.registerTool(
+    "get_version",
+    {
+      description: "Read one saved version of a note. `version` comes from list_versions, or 'latest' for the most recent. Returns {path, version, content}.",
+      inputSchema: z.object({
+        path: z.string().describe("Vault-relative path."),
+        version: z.string().describe("A version from list_versions, or 'latest'."),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ path, version }) => run(() => vault.getVersion(path, version)),
+  );
+
+  server.registerTool(
+    "restore_version",
+    {
+      description:
+        "Replace a note with one of its saved versions (or recreate it if it was deleted). The current content is saved to history first, " +
+        "so a restore can itself be undone. Check the version with get_version before restoring. Returns {path, etag, changed, restored_from}.",
+      inputSchema: z.object({
+        path: z.string().describe("Vault-relative path."),
+        version: z.string().describe("A version from list_versions, or 'latest'."),
+        if_match: IF_MATCH,
+      }),
+      annotations: { destructiveHint: true },
+    },
+    async ({ path, version, if_match }) => run(() => vault.restoreVersion(path, version, if_match)),
   );
 
   return server;

@@ -1,16 +1,20 @@
 // R2-backed vault operations.
 
 import {
+  addTasks,
   applyEdit,
   frontmatterObject,
   headings,
   type EditMode,
   type JsonValue,
   MarkdownError,
+  outline,
   parse,
   parseFrontmatter,
+  sectionText,
   serialize,
   setFrontmatterKey,
+  setTask,
   strayFrontmatter,
   summarizeEdit,
 } from "./markdown";
@@ -177,6 +181,38 @@ export class Vault {
     );
   }
 
+  /** One section of a note (heading line included). */
+  async getSection(path: string, section: string) {
+    const n = await this.get(path);
+    try {
+      const { heading, text } = sectionText(parse(n.content).body, section);
+      return { path: n.path, etag: n.etag, section: heading.text, level: heading.level, content: text };
+    } catch (e) {
+      if (e instanceof MarkdownError) throw new VaultError(`${n.path}: ${e.message}`);
+      throw e;
+    }
+  }
+
+  /** A note's frontmatter and headings, without its body. */
+  async outline(path: string) {
+    const n = await this.get(path);
+    const doc = parse(n.content);
+    let frontmatter: Record<string, unknown> = {};
+    try {
+      frontmatter = frontmatterObject(doc.frontmatter);
+    } catch {
+      frontmatter = {};
+    }
+    return {
+      path: n.path,
+      etag: n.etag,
+      bytes: new TextEncoder().encode(n.content).length,
+      lines: n.content === "" ? 0 : n.content.replace(/\r?\n$/, "").split(/\r?\n/).length,
+      frontmatter,
+      headings: outline(doc),
+    };
+  }
+
   async search(q: string, limit = 50, folder = "") {
     const needle = q.trim().toLowerCase();
     if (!needle) throw new VaultError("missing q");
@@ -310,22 +346,145 @@ export class Vault {
     return cur;
   }
 
-  async update(path: string, mode: EditMode, content: string, target?: string, ifMatch?: string) {
-    if (typeof content !== "string") throw new VaultError("missing content");
+  /** Apply `edit` to a note's body and write the result (skipping the write when nothing changed). */
+  private async editBody<T extends object>(
+    path: string,
+    ifMatch: string | undefined,
+    edit: (body: string[]) => { body: string[]; extra: T },
+  ) {
     const cur = await this.readForEdit(path, ifMatch);
     const doc = parse(cur.content);
     let result;
     try {
-      result = applyEdit(doc.body, mode, content, target);
+      result = edit(doc.body);
     } catch (e) {
       if (e instanceof MarkdownError) throw new VaultError(`${cur.path}: ${e.message}`);
       throw e;
     }
     const next = serialize({ ...doc, body: result.body });
     this.checkSize(next);
-    if (next === cur.content) return { path: cur.path, etag: cur.etag, changed: false, diff: "(no change)" };
+    if (next === cur.content) return { path: cur.path, etag: cur.etag, changed: false, ...result.extra };
     const written = await this.commit(cur.path, next, cur);
-    return { ...written, changed: true, diff: summarizeEdit(result) };
+    return { ...written, changed: true, ...result.extra };
+  }
+
+  async update(path: string, mode: EditMode, content: string, target?: string, ifMatch?: string) {
+    if (typeof content !== "string") throw new VaultError("missing content");
+    let diff = "(no change)";
+    const out = await this.editBody(path, ifMatch, (body) => {
+      const r = applyEdit(body, mode, content, target);
+      diff = summarizeEdit(r);
+      return { body: r.body, extra: {} };
+    });
+    return { ...out, diff: out.changed ? diff : "(no change)" };
+  }
+
+  // -------------------------------------------------------------------------
+  // TODO checkboxes
+
+  private todoPath(path?: string) {
+    return path?.trim() ? path : `${this.cfg.campaignRoot}/TODO.md`;
+  }
+
+  async setTodo(opts: { path?: string; item: string; done?: boolean; section?: string; ifMatch?: string }) {
+    const done = opts.done ?? true;
+    return this.editBody(this.todoPath(opts.path), opts.ifMatch, (body) => {
+      const r = setTask(body, opts.item, done, opts.section);
+      return {
+        body: r.body,
+        extra: { item: r.task.text, done: r.task.done, line: r.task.index + 1, ...(r.changed ? {} : { note: `already ${done ? "checked" : "unchecked"}` }) },
+      };
+    });
+  }
+
+  async addTodo(opts: { path?: string; items: string[]; section?: string; ifMatch?: string }) {
+    if (!Array.isArray(opts.items)) throw new VaultError("missing items");
+    let diff = "";
+    const out = await this.editBody(this.todoPath(opts.path), opts.ifMatch, (body) => {
+      const r = addTasks(body, opts.items, opts.section);
+      diff = summarizeEdit(r);
+      return { body: r.body, extra: {} };
+    });
+    return { ...out, diff };
+  }
+
+  // -------------------------------------------------------------------------
+  // History
+
+  private historyBucket(): R2Bucket {
+    if (!this.cfg.history) throw new VaultError("version history isn't enabled (no HISTORY bucket is bound to this Worker)");
+    return this.cfg.history;
+  }
+
+  /** Saved versions of a note, newest first. */
+  async listVersions(path: string, limit = 20) {
+    const rel = cleanPath(path);
+    requireMarkdown(rel);
+    this.checkRead(rel);
+    const bucket = this.historyBucket();
+    limit = Math.min(Math.max(1, Math.floor(limit) || 20), 100);
+    const found: { version: string; size: number }[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await bucket.list({ prefix: `${rel}@`, cursor, limit: 1000 });
+      for (const o of page.objects) found.push({ version: o.key.slice(rel.length + 1), size: o.size });
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    // Versions are ISO timestamps, so they sort as text.
+    found.sort((a, b) => b.version.localeCompare(a.version));
+    return {
+      path: rel,
+      total: found.length,
+      versions: found.slice(0, limit).map((v) => ({ version: v.version, saved_at: v.version, bytes: v.size })),
+    };
+  }
+
+  private async readVersion(rel: string, version: string) {
+    const bucket = this.historyBucket();
+    let v = (version ?? "").trim();
+    if (v.startsWith(`${rel}@`)) v = v.slice(rel.length + 1);
+    if (!v) throw new VaultError("missing version");
+    if (v === "latest") {
+      const listed = await this.listVersions(rel, 1);
+      if (!listed.versions.length) throw new VaultError(`no saved versions of ${rel}`);
+      v = listed.versions[0].version;
+    }
+    const obj = await bucket.get(`${rel}@${v}`);
+    if (!obj) throw new VaultError(`no version ${v} of ${rel}. Use list_versions to see what's saved.`);
+    return { version: v, content: await obj.text() };
+  }
+
+  async getVersion(path: string, version: string) {
+    const rel = cleanPath(path);
+    requireMarkdown(rel);
+    this.checkRead(rel);
+    const v = await this.readVersion(rel, version);
+    return { path: rel, version: v.version, content: v.content };
+  }
+
+  /** Put a saved version back as the current note. The note being replaced is saved to history first, so a restore can be undone. */
+  async restoreVersion(path: string, version: string, ifMatch?: string) {
+    const rel = cleanPath(path);
+    requireMarkdown(rel);
+    this.checkRead(rel);
+    this.checkWrite(rel);
+    const v = await this.readVersion(rel, version);
+    this.checkSize(v.content);
+    const existing = await this.tryGet(rel);
+    const want = normEtag(ifMatch);
+    if (want && (!existing || existing.etag !== want)) {
+      throw new ConflictError(
+        existing
+          ? `${rel} changed since you read it (etag ${existing.etag}, you sent ${want}). Nothing was restored.`
+          : `${rel} no longer exists, so if_match can't match. Call again without if_match to recreate it from this version.`,
+        { path: rel, etag: existing?.etag ?? null, content: existing?.content ?? null },
+      );
+    }
+    if (existing && existing.content === v.content) {
+      return { path: rel, etag: existing.etag, changed: false, restored_from: v.version, note: "the note already matches that version" };
+    }
+    const written = await this.commit(rel, v.content, existing);
+    return { ...written, changed: true, restored_from: v.version };
   }
 
   async setFrontmatter(path: string, key: string, value: JsonValue, ifMatch?: string) {
