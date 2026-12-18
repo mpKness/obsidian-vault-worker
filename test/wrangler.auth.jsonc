@@ -22,6 +22,9 @@
 
   "vars": {
     "PUBLIC_URL": "http://localhost:8798",
+    // Numeric GitHub user ids allowed to connect (api.github.com/users/<login> → "id").
+    // When set, only ids are checked; ALLOWED_GITHUB_USERS is the fallback.
+    "ALLOWED_GITHUB_IDS": "42",
     "ALLOWED_GITHUB_USERS": "mpKness",
     // If Remotely Save puts the vault under a folder in the bucket, put it here (e.g. "ETU").
     "VAULT_PREFIX": "",

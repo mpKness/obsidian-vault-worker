@@ -9,8 +9,13 @@ export interface Env {
 
   GITHUB_CLIENT_ID: string;
   GITHUB_CLIENT_SECRET: string;
-  /** Comma-separated GitHub usernames allowed to connect. */
-  ALLOWED_GITHUB_USERS: string;
+  /**
+   * Comma-separated numeric GitHub user ids allowed to connect. When set, this
+   * is the only check (logins can be renamed and reused; ids can't).
+   */
+  ALLOWED_GITHUB_IDS?: string;
+  /** Comma-separated GitHub usernames allowed to connect. Used only when ALLOWED_GITHUB_IDS is empty. */
+  ALLOWED_GITHUB_USERS?: string;
 
   /** Key prefix inside the bucket where the vault lives, e.g. "ETU/". Empty = bucket root. */
   VAULT_PREFIX?: string;

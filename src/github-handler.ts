@@ -4,6 +4,7 @@
 
 import type { AuthRequest, OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { AuthorizationError, authorizationErrorRedirect } from "@cloudflare/workers-oauth-provider";
+import { isAllowedGitHubUser } from "./allowlist";
 import type { Env } from "./env";
 
 type HandlerEnv = Env & { OAUTH_PROVIDER: OAuthHelpers };
@@ -110,11 +111,7 @@ async function handleCallback(request: Request, env: HandlerEnv): Promise<Respon
   if (!userRes.ok) throw new Error(`GitHub user lookup failed: ${userRes.status}`);
   const user = (await userRes.json()) as { login: string; id: number };
 
-  const allowed = (env.ALLOWED_GITHUB_USERS ?? "")
-    .split(",")
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  if (!allowed.includes(user.login.toLowerCase())) {
+  if (!isAllowedGitHubUser(user, env)) {
     return page("Not allowed", `<h1>Access denied</h1><p>GitHub user <code>${esc(user.login)}</code> isn't allowed to use this vault.</p>`, 403, resumed.headers);
   }
 
@@ -123,7 +120,7 @@ async function handleCallback(request: Request, env: HandlerEnv): Promise<Respon
     userId: String(user.id),
     metadata: { label: user.login },
     scope: authReq.scope,
-    props: { login: user.login },
+    props: { login: user.login, githubId: user.id },
   });
   const headers = new Headers(resumed.headers);
   headers.set("Location", redirectTo);
