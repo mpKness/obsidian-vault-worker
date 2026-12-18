@@ -31,7 +31,10 @@
     "VAULT_PREFIX": "",
     // Folders Claude may write to directly. "*" = anywhere. Everything else goes through draft_note.
     "WRITE_ALLOW_PREFIXES": "*",
-    "STAGING_PREFIX": "_Staging"
+    "STAGING_PREFIX": "_Staging",
+    // Audit log of tool calls, kept in the history bucket under audit/.
+    // "all" (default) logs every call, "writes" skips read-only tools, "off" disables it.
+    "AUDIT_LOG": "all"
   }
   // Secrets (not in this file):
   //   npx wrangler secret put GITHUB_CLIENT_ID

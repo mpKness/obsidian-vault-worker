@@ -4,6 +4,7 @@ import { env, exports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it } from "vitest";
 import SESSION_TEMPLATE from "./fixtures/Session.md.md?raw";
 import { Vault } from "../src/vault";
+import { AuditLog } from "../src/audit";
 
 const VAULT = (env as any).VAULT as R2Bucket;
 const HISTORY = (env as any).HISTORY as R2Bucket;
@@ -35,6 +36,11 @@ async function call(name: string, args: Record<string, unknown> = {}) {
 
 const put = (path: string, content: string) => VAULT.put(path, content);
 const read = async (path: string) => (await VAULT.get(path))?.text();
+/** Saved versions only (the history bucket also holds the audit log under audit/). */
+const listVersions = async () => {
+  const listed = await HISTORY.list();
+  return { objects: listed.objects.filter((o) => !o.key.startsWith("audit/")) };
+};
 
 async function clearBuckets() {
   for (const b of [VAULT, HISTORY]) {
@@ -76,6 +82,7 @@ describe("tool registration", () => {
         "rename_note",
         "promote_draft",
         "delete_note",
+        "get_audit_log",
       ]),
     );
   });
@@ -125,7 +132,7 @@ describe("etags and if_match", () => {
   it("saves the previous version to the history bucket", async () => {
     await put("n.md", "old\n");
     await call("update_note", { path: "n.md", mode: "append", content: "new" });
-    const hist = await HISTORY.list();
+    const hist = await listVersions();
     expect(hist.objects).toHaveLength(1);
     expect(hist.objects[0].key).toMatch(/^n\.md@/);
     expect(await (await HISTORY.get(hist.objects[0].key))!.text()).toBe("old\n");
@@ -399,7 +406,7 @@ describe("complete_todo / add_todo", () => {
     const res = await call("complete_todo", { item: "nina" });
     expect(res.data).toMatchObject({ path: `${ROOT}/TODO.md`, changed: true, item: "Write Nina's lines", done: true, line: 6 });
     expect(await read(`${ROOT}/TODO.md`)).toContain("- [x] Write Nina's lines");
-    expect((await HISTORY.list()).objects).toHaveLength(1);
+    expect((await listVersions()).objects).toHaveLength(1);
   });
 
   it("refuses an ambiguous item without writing", async () => {
@@ -744,5 +751,108 @@ describe("get_backlinks", () => {
     expect(data).toMatchObject({ exists: false, linking_notes: 1 });
     expect((await call("get_backlinks", { path: NINA, folder: `${ROOT}/Plots` })).data.linking_notes).toBe(1);
     expect((await call("get_backlinks", { path: "../x.md" })).isError).toBe(true);
+  });
+});
+
+describe("audit log", () => {
+  it("records who called which tool, without note bodies", async () => {
+    await call("create_note", { path: "a.md", content: "secret plans\n" });
+    await call("get_note", { path: "a.md" });
+    const { data } = await call("get_audit_log", {});
+    expect(data.level).toBe("all");
+    expect(data.entries.map((e: any) => e.tool)).toEqual(["get_note", "create_note"]);
+    const [read, write] = data.entries;
+    expect(write).toMatchObject({
+      login: "tester",
+      github_id: 1,
+      tool: "create_note",
+      kind: "write",
+      ok: true,
+      args: { path: "a.md", content_bytes: 13 },
+      result: { path: "a.md", created: true },
+    });
+    expect(JSON.stringify(write)).not.toContain("secret plans");
+    expect(read).toMatchObject({ tool: "get_note", kind: "read", ok: true, args: { path: "a.md" } });
+    expect(read.result).toBeUndefined();
+    expect(Date.parse(write.at)).toBeLessThanOrEqual(Date.parse(read.at));
+  });
+
+  it("records failures with the error", async () => {
+    await put("a.md", "x\n");
+    await call("create_note", { path: "a.md", content: "y" });
+    const { data } = await call("get_audit_log", { errors_only: true });
+    expect(data.entries).toHaveLength(1);
+    expect(data.entries[0]).toMatchObject({ tool: "create_note", ok: false });
+    expect(data.entries[0].error).toMatch(/already exists/);
+  });
+
+  it("keeps where history saved the old copy, so a delete can be undone from the log", async () => {
+    await put("Folder/n.md", "keep\n");
+    await call("delete_note", { path: "Folder/n.md" });
+    const { data } = await call("get_audit_log", { tool: "delete_note" });
+    expect(data.entries[0].result).toMatchObject({ path: "Folder/n.md", deleted: true });
+    expect(data.entries[0].result.saved_as).toMatch(/^Folder\/n\.md@/);
+  });
+
+  it("records link updates from a move", async () => {
+    await put("Old.md", "x\n");
+    await put("Other.md", "See [[Old]].\n");
+    await call("move_note", { from: "Old.md", to: "Sub/New.md" });
+    const { data } = await call("get_audit_log", { writes_only: true });
+    expect(data.entries[0]).toMatchObject({ tool: "move_note", result: { from: "Old.md", to: "Sub/New.md", links_updated: ["Other.md"] } });
+  });
+
+  it("filters by path, folder, tool, user and writes_only", async () => {
+    await call("create_note", { path: "A/one.md", content: "1" });
+    await call("create_note", { path: "B/two.md", content: "2" });
+    await call("get_note", { path: "A/one.md" });
+    await call("batch_get_notes", { paths: ["B/two.md", "A/one.md"] });
+
+    const byPath = await call("get_audit_log", { path: "A/one.md" });
+    expect(byPath.data.entries.map((e: any) => e.tool)).toEqual(["batch_get_notes", "get_note", "create_note"]);
+    const byFolder = await call("get_audit_log", { path: "B", writes_only: true });
+    expect(byFolder.data.entries.map((e: any) => e.args.path)).toEqual(["B/two.md"]);
+    const byTool = await call("get_audit_log", { tool: "get_note" });
+    expect(byTool.data.count).toBe(1);
+    expect((await call("get_audit_log", { user: "tester" })).data.count).toBeGreaterThanOrEqual(4);
+    expect((await call("get_audit_log", { user: "1" })).data.count).toBeGreaterThanOrEqual(4);
+    expect((await call("get_audit_log", { user: "someone-else" })).data.count).toBe(0);
+  });
+
+  it("pages with limit and cursor, and filters by time", async () => {
+    for (const n of [1, 2, 3, 4, 5]) await call("create_note", { path: `n${n}.md`, content: "x" });
+    const first = await call("get_audit_log", { tool: "create_note", limit: 2 });
+    expect(first.data.entries.map((e: any) => e.args.path)).toEqual(["n5.md", "n4.md"]);
+    expect(first.data.next_cursor).toBeTruthy();
+    const second = await call("get_audit_log", { tool: "create_note", limit: 2, cursor: first.data.next_cursor });
+    expect(second.data.entries.map((e: any) => e.args.path)).toEqual(["n3.md", "n2.md"]);
+
+    const future = new Date(Date.now() + 60_000).toISOString();
+    expect((await call("get_audit_log", { since: future })).data.count).toBe(0);
+    expect((await call("get_audit_log", { tool: "create_note", until: future })).data.count).toBe(5);
+    expect((await call("get_audit_log", { tool: "create_note", until: "2000-01-01" })).data.count).toBe(0);
+    expect((await call("get_audit_log", { since: "not a date" })).text).toMatch(/isn't a date/);
+  });
+
+  it("records refused sign-ins", async () => {
+    await (exports as any).default.fetch("http://localhost:8799/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Host: "localhost", "x-test-github-id": "999" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    // The denied entry is written in the background.
+    for (let i = 0; i < 20 && !(await HISTORY.list({ prefix: "audit/" })).objects.length; i++) await new Promise((r) => setTimeout(r, 10));
+    const { data } = await call("get_audit_log", { errors_only: true });
+    expect(data.entries[0]).toMatchObject({ kind: "denied", github_id: 999, ok: false });
+  });
+
+  it("skips reads at level 'writes' and logs nothing when off", async () => {
+    const writes = new AuditLog(HISTORY, "writes", { login: "x" });
+    await writes.recordCall("get_note", true, { path: "a.md" }, Date.now(), { text: "{}" });
+    await writes.recordCall("create_note", false, { path: "a.md", content: "x" }, Date.now(), { text: '{"path":"a.md","created":true}' });
+    const off = new AuditLog(HISTORY, "off");
+    await off.recordCall("create_note", false, { path: "b.md" }, Date.now(), { text: "{}" });
+    const { entries } = await writes.read();
+    expect(entries.map((e) => `${e.tool} ${e.args?.path}`)).toEqual(["create_note a.md"]);
   });
 });
