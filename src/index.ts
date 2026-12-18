@@ -1,5 +1,6 @@
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
+import { isAllowedGitHubUser } from "./allowlist";
 import type { Env } from "./env";
 import { GitHubHandler } from "./github-handler";
 import { buildServer } from "./mcp";
@@ -27,9 +28,18 @@ function vaultFor(env: Env) {
 }
 
 // Authenticated MCP endpoint. OAuthProvider only lets requests through here
-// once they carry a valid access token issued after GitHub login.
+// once they carry a valid access token issued after GitHub login. We check the
+// allowlist again on every request so that tightening it also cuts off tokens
+// that were issued before the change.
 export const McpApi: ExportedHandler<Env> = {
   fetch(request, env, ctx) {
+    const props = ((ctx as any).props ?? {}) as { login?: string; githubId?: number };
+    if (!isAllowedGitHubUser({ login: props.login, id: props.githubId }, env)) {
+      return Response.json(
+        { error: "forbidden", error_description: "This GitHub account isn't allowed to use this vault. Reconnect to sign in again." },
+        { status: 403 },
+      );
+    }
     const { vault, opts } = vaultFor(env);
     const handler = createMcpHandler(() => buildServer(vault, opts), {
       route: "/mcp",

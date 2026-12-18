@@ -76,7 +76,12 @@ Obsidian (Android) ─┘
 ## Security
 
 - `/mcp` needs an OAuth access token. Claude gets one by sending you through a
-  consent page and a GitHub login; only users in `ALLOWED_GITHUB_USERS` get in.
+  consent page and a GitHub login. Only the GitHub user ids in `ALLOWED_GITHUB_IDS`
+  get in (or, if that's empty, the logins in `ALLOWED_GITHUB_USERS`; if both are
+  empty nobody does). Ids are preferred because a login can be renamed and then
+  claimed by someone else.
+- `/mcp` checks the allowlist again on every request, so removing someone from it
+  also cuts off tokens they already hold.
 - Paths are normalized, `..` is rejected, and only `.md`/`.markdown` files can be read or written.
 - Tokens are stored hashed in KV (handled by `@cloudflare/workers-oauth-provider`).
 
@@ -171,7 +176,8 @@ app signed into your account, phone included.
 | Var | Default | Notes |
 |-----|---------|-------|
 | `PUBLIC_URL` | — | Origin the Worker is served on. Must match exactly. |
-| `ALLOWED_GITHUB_USERS` | — | Comma-separated GitHub usernames |
+| `ALLOWED_GITHUB_IDS` | — | Comma-separated numeric GitHub user ids (see `https://api.github.com/users/<login>`). When set, only ids are checked |
+| `ALLOWED_GITHUB_USERS` | — | Comma-separated GitHub usernames, used only when `ALLOWED_GITHUB_IDS` is empty |
 | `VAULT_PREFIX` | `""` | Folder inside the bucket where the vault lives |
 | `READ_ALLOW_PREFIXES` | all | Comma-separated folders Claude may read |
 | `WRITE_ALLOW_PREFIXES` | `*` | Folders `create_note` may write to. `*` = anywhere, empty = drafts only |
