@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { AuditLog } from "./audit";
 import { ConflictError, Vault, VaultError } from "./vault";
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
@@ -47,10 +48,10 @@ export interface ServerOptions {
   templatesDir: string;
 }
 
-export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
+export function buildServer(vault: Vault, opts: ServerOptions, audit?: AuditLog): McpServer {
   const { writeAllow, stagingPrefix, campaignRoot, templatesDir } = opts;
   const server = new McpServer(
-    { name: "obsidian-vault", version: "2.4.0" },
+    { name: "obsidian-vault", version: "2.5.0" },
     {
       instructions:
         "Tools for Michael's Obsidian vault of tabletop RPG notes (Savage Worlds campaign under '" +
@@ -64,9 +65,29 @@ export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
         "search_notes ranks results and accepts \"phrases\", -exclusions and a tag filter; get_backlinks shows which notes link to a note. " +
         "Use complete_todo/add_todo for checkbox lists. move_note/rename_note update [[links]] to the note; promote_draft moves an approved draft out of staging. " +
         "Every overwrite, move and delete is saved to history: list_versions, get_version and restore_version undo mistakes. " +
+        "get_audit_log shows who called which tool and when. " +
         `create_note writes directly (allowed under: ${writeAllow.length ? writeAllow.join(", ") : "nowhere"}); draft_note writes to ${stagingPrefix}/ for review.`,
     },
   );
+
+  // Record every tool call in the audit log. Wrapping registerTool here keeps
+  // each tool's typed arguments below and means a new tool can't forget to log.
+  if (audit?.enabled) {
+    const register = server.registerTool.bind(server);
+    server.registerTool = ((name: string, config: any, cb: any) =>
+      register(name, config, async (args: any, extra: any) => {
+        const started = Date.now();
+        let res: ToolResult;
+        try {
+          res = await cb(args, extra);
+        } catch (e) {
+          await audit.recordCall(name, !!config?.annotations?.readOnlyHint, args, started, { isError: true, text: e instanceof Error ? e.message : String(e) });
+          throw e;
+        }
+        await audit.recordCall(name, !!config?.annotations?.readOnlyHint, args, started, { isError: res?.isError, text: res?.content?.[0]?.text });
+        return res;
+      })) as typeof server.registerTool;
+  }
 
   server.registerTool(
     "list_notes",
@@ -436,6 +457,35 @@ export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
       annotations: { destructiveHint: true },
     },
     async ({ path, if_match }) => run(() => vault.delete(path, if_match)),
+  );
+
+  server.registerTool(
+    "get_audit_log",
+    {
+      description:
+        "The audit log: who called which tool, when, with which arguments, and whether it worked. Newest first. " +
+        "Each entry is {at, login, github_id, tool, kind ('read' | 'write' | 'denied'), ok, ms, args, result?, error?}. " +
+        "Note bodies aren't logged, only their size (args.content_bytes); a write's result keeps what changed and where history saved the old copy (saved_as, source_saved_as), " +
+        "which you can pass to get_version/restore_version. 'denied' entries are sign-ins the allowlist refused. " +
+        "Use path to see everything that touched a note or folder, writes_only to skip reads. Returns {level, count, scanned, entries, next_cursor?}.",
+      inputSchema: z.object({
+        limit: z.number().int().min(1).max(500).optional().describe("Max entries (default 50)."),
+        since: z.string().optional().describe("Only entries at or after this ISO date/time, e.g. '2026-12-18' or '2026-12-18T06:00:00Z'."),
+        until: z.string().optional().describe("Only entries before this ISO date/time."),
+        tool: z.string().optional().describe("Only calls to this tool, e.g. 'delete_note'."),
+        path: z.string().optional().describe("Only calls whose arguments or result name this note path, or anything under this folder."),
+        user: z.string().optional().describe("Only calls by this GitHub login or numeric id."),
+        writes_only: z.boolean().optional().describe("Skip read-only calls (default false)."),
+        errors_only: z.boolean().optional().describe("Only failed calls and refused sign-ins (default false)."),
+        cursor: z.string().optional().describe("next_cursor from the previous page."),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async (args) =>
+      run(async () => {
+        if (!audit) throw new VaultError("the audit log isn't available (no HISTORY bucket is bound to this Worker)");
+        return audit.read(args);
+      }),
   );
 
   return server;

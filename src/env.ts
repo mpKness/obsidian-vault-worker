@@ -29,4 +29,6 @@ export interface Env {
   CAMPAIGN_ROOT?: string;
   /** Templates folder. Default "Templates". */
   TEMPLATES_DIR?: string;
+  /** Audit log of tool calls, kept in the HISTORY bucket under audit/: "all" (default), "writes", or "off". */
+  AUDIT_LOG?: string;
 }

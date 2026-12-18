@@ -1,6 +1,7 @@
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { createMcpHandler } from "agents/mcp/server";
 import { isAllowedGitHubUser } from "./allowlist";
+import { AuditLog, parseAuditLevel } from "./audit";
 import type { Env } from "./env";
 import { GitHubHandler } from "./github-handler";
 import { buildServer } from "./mcp";
@@ -34,14 +35,18 @@ function vaultFor(env: Env) {
 export const McpApi: ExportedHandler<Env> = {
   fetch(request, env, ctx) {
     const props = ((ctx as any).props ?? {}) as { login?: string; githubId?: number };
+    const audit = new AuditLog(env.HISTORY, parseAuditLevel(env.AUDIT_LOG), { login: props.login, githubId: props.githubId });
     if (!isAllowedGitHubUser({ login: props.login, id: props.githubId }, env)) {
+      ctx.waitUntil(
+        audit.record({ at: new Date().toISOString(), login: props.login, github_id: props.githubId, tool: "(mcp request)", kind: "denied", ok: false, error: "not on the allowlist" }),
+      );
       return Response.json(
         { error: "forbidden", error_description: "This GitHub account isn't allowed to use this vault. Reconnect to sign in again." },
         { status: 403 },
       );
     }
     const { vault, opts } = vaultFor(env);
-    const handler = createMcpHandler(() => buildServer(vault, opts), {
+    const handler = createMcpHandler(() => buildServer(vault, opts, audit), {
       route: "/mcp",
       allowedHostnames: [new URL(env.PUBLIC_URL).hostname, "localhost", "127.0.0.1"],
     });

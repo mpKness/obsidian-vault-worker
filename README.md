@@ -36,6 +36,7 @@ Obsidian (Android) ─┘
 | `rename_note(path, new_name, …)` | Same as `move_note`, keeping the folder |
 | `promote_draft(path, to?, …)` | Move an approved draft out of `_Staging/` (to its drafted path by default) |
 | `delete_note(path, if_match?)` | Delete a note after saving it to history |
+| `get_audit_log(limit?, since?, until?, tool?, path?, user?, writes_only?, errors_only?, cursor?)` | Who called which tool, when, with what, and whether it worked; newest first |
 
 ### Editing rules
 
@@ -73,6 +74,35 @@ Obsidian (Android) ─┘
   then as a substring, trying items that would actually change first. If the best
   match is still more than one item, nothing is written and the error lists them.
   Checkbox characters other than a space (`[x]`, `[-]`, `[/]`) count as done.
+
+### Audit log
+
+Every tool call is recorded in the `obsidian-vault-history` bucket under
+`audit/`, one small object per call, so it never syncs into Obsidian. An entry
+looks like:
+
+```json
+{"at": "2026-12-18T06:30:01.123Z", "login": "mpKness", "github_id": 15220410,
+ "tool": "delete_note", "kind": "write", "ok": true, "ms": 41,
+ "args": {"path": "Degrees of Horror/Plots/Old.md"},
+ "result": {"path": "Degrees of Horror/Plots/Old.md", "deleted": true,
+            "saved_as": "Degrees of Horror/Plots/Old.md@2026-12-18T06:30:01.100Z"}}
+```
+
+- Note bodies are never logged, only their size (`content_bytes`); history already
+  keeps old versions. A write's `result` keeps what changed, the links a move
+  rewrote, and where history saved the old copy (`saved_as`), which
+  `get_version`/`restore_version` take.
+- Failed calls keep the error. Requests from a signed-in account that's no longer on
+  the allowlist are logged as `kind: "denied"`.
+- `get_audit_log` reads it newest first, filtered by time, tool, note path or
+  folder, user, writes only or errors only. It only uses list calls (1,000 entries
+  per call), scanning up to 5,000 entries per request; `next_cursor` continues.
+- `AUDIT_LOG` in `wrangler.jsonc` sets what's logged: `all` (default), `writes`
+  (skip read-only tools) or `off`.
+- Entries are kept forever. To expire them, add an R2 lifecycle rule on the
+  history bucket for the `audit/` prefix, e.g.
+  `npx wrangler r2 bucket lifecycle add obsidian-vault-history audit-90d audit/ --expire-days 90`.
 
 ## Security
 
