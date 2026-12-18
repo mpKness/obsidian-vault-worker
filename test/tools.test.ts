@@ -59,6 +59,7 @@ describe("tool registration", () => {
         "get_note",
         "batch_get_notes",
         "search_notes",
+        "get_backlinks",
         "create_note",
         "draft_note",
         "update_note",
@@ -662,5 +663,86 @@ describe("delete_note", () => {
     await put("d.md", "x\n");
     await expect(vault.delete("d.md")).rejects.toThrow(/history isn't enabled/);
     expect(await read("d.md")).toBe("x\n");
+  });
+});
+
+describe("search_notes", () => {
+  beforeEach(async () => {
+    await put(`${ROOT}/NPC Wildcards/Nina.md`, "---\ntags: [npc/villain]\naliases: [The Widow]\n---\n# Nina\n\nRuns the mill.\n");
+    await put(`${ROOT}/Session Notes/Session 3.md`, "# Session 3\n\n## Recap\nNina showed us the red door at the mill.\n");
+    await put(`${ROOT}/Plots/Mill.md`, "# The Mill\n\nA red barn door. #location\n");
+  });
+
+  it("ranks, requires all words and returns snippets with headings", async () => {
+    const { data } = await call("search_notes", { q: "nina mill" });
+    expect(data.hits.map((h: any) => h.path)).toEqual([`${ROOT}/NPC Wildcards/Nina.md`, `${ROOT}/Session Notes/Session 3.md`]);
+    expect(data.hits[1].snippets).toEqual([{ line: 4, heading: "Recap", text: "Nina showed us the red door at the mill." }]);
+    expect(data.hits[0].tags).toEqual(["npc/villain"]);
+  });
+
+  it("supports phrases, exclusions, aliases and tags", async () => {
+    expect((await call("search_notes", { q: '"red door"' })).data.hits.map((h: any) => h.path)).toEqual([`${ROOT}/Session Notes/Session 3.md`]);
+    expect((await call("search_notes", { q: "mill -nina" })).data.hits.map((h: any) => h.path)).toEqual([`${ROOT}/Plots/Mill.md`]);
+    expect((await call("search_notes", { q: "widow" })).data.hits[0]).toMatchObject({ path: `${ROOT}/NPC Wildcards/Nina.md`, matched_in: ["alias", "content", "frontmatter"] });
+    expect((await call("search_notes", { tag: "#npc" })).data.hits.map((h: any) => h.path)).toEqual([`${ROOT}/NPC Wildcards/Nina.md`]);
+    expect((await call("search_notes", { q: "red", tag: "location" })).data.total_matches).toBe(1);
+  });
+
+  it("errors on an empty query and respects folder and limit", async () => {
+    expect((await call("search_notes", { q: "-nina" })).isError).toBe(true);
+    expect((await call("search_notes", {})).isError).toBe(true);
+    expect((await call("search_notes", { q: "mill", folder: `${ROOT}/Plots` })).data.total_matches).toBe(1);
+    const limited = (await call("search_notes", { q: "mill", limit: 1 })).data;
+    expect(limited).toMatchObject({ total_matches: 3, count: 1 });
+  });
+});
+
+describe("get_backlinks", () => {
+  const NINA = `${ROOT}/NPC Wildcards/Nina.md`;
+  beforeEach(async () => {
+    await put(NINA, "---\naliases: [The Widow]\n---\n# Nina\nSee [[#Stats]] and [[Nina]].\n");
+    await put(`${ROOT}/Session Notes/Session 3.md`, "# Session 3\n## Recap\nMet [[Nina|her]] and ![[NPC Wildcards/Nina#Stats]].\n```\n[[Nina]]\n```\n");
+    await put(`${ROOT}/Plots/Mill.md`, "---\nnpc: \"[[Nina]]\"\n---\nSee [her](../NPC%20Wildcards/Nina.md).\n");
+    await put(`${ROOT}/Plots/Widow.md`, "The Widow was seen near the mill. Nina too.\n");
+    await put(`Archive/Very Old Campaigns/Unused/Nina.md`, "A different Nina.\n");
+    await put(`Archive/Very Old Campaigns/Unused/Notes.md`, "[[Nina]] here means the other one.\n");
+  });
+
+  it("lists linking notes with line, heading and context, resolving like Obsidian", async () => {
+    const { data } = await call("get_backlinks", { path: NINA });
+    expect(data).toMatchObject({ path: NINA, exists: true, linking_notes: 2, total_links: 4 });
+    expect(data.backlinks).toEqual([
+      {
+        path: `${ROOT}/Plots/Mill.md`,
+        count: 2,
+        links: [
+          { line: 2, heading: "(frontmatter)", link: "[[Nina]]", context: 'npc: "[[Nina]]"' },
+          { line: 4, heading: null, link: "[her](../NPC%20Wildcards/Nina.md)", context: "See [her](../NPC%20Wildcards/Nina.md)." },
+        ],
+      },
+      {
+        path: `${ROOT}/Session Notes/Session 3.md`,
+        count: 2,
+        links: [
+          { line: 3, heading: "Recap", link: "[[Nina|her]]", context: "Met [[Nina|her]] and ![[NPC Wildcards/Nina#Stats]]." },
+          { line: 3, heading: "Recap", link: "![[NPC Wildcards/Nina#Stats]]", embed: true, context: "Met [[Nina|her]] and ![[NPC Wildcards/Nina#Stats]]." },
+        ],
+      },
+    ]);
+    expect(data.unlinked_mentions).toBeUndefined();
+  });
+
+  it("finds unlinked mentions of the name and aliases", async () => {
+    const { data } = await call("get_backlinks", { path: NINA, include_unlinked: true });
+    expect(data.aliases).toEqual(["The Widow"]);
+    expect(data.unlinked_mentions.map((m: any) => m.path)).toEqual([`Archive/Very Old Campaigns/Unused/Nina.md`, `${ROOT}/Plots/Widow.md`]);
+  });
+
+  it("works for a note that doesn't exist yet, and with folder", async () => {
+    await put(`${ROOT}/Plots/Hooks.md`, "Find [[The Lighthouse]].\n");
+    const { data } = await call("get_backlinks", { path: `${ROOT}/Places/The Lighthouse.md` });
+    expect(data).toMatchObject({ exists: false, linking_notes: 1 });
+    expect((await call("get_backlinks", { path: NINA, folder: `${ROOT}/Plots` })).data.linking_notes).toBe(1);
+    expect((await call("get_backlinks", { path: "../x.md" })).isError).toBe(true);
   });
 });

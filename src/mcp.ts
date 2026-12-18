@@ -50,7 +50,7 @@ export interface ServerOptions {
 export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
   const { writeAllow, stagingPrefix, campaignRoot, templatesDir } = opts;
   const server = new McpServer(
-    { name: "obsidian-vault", version: "2.3.0" },
+    { name: "obsidian-vault", version: "2.4.0" },
     {
       instructions:
         "Tools for Michael's Obsidian vault of tabletop RPG notes (Savage Worlds campaign under '" +
@@ -61,6 +61,7 @@ export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
         "Edit workflow: read with get_note (it returns an etag), then edit with update_note or set_frontmatter_key passing if_match=<etag>. " +
         "Prefer update_note over rewriting whole notes. On a conflict error, merge into the returned current content and retry with the new etag. " +
         "For long notes, call get_note_outline first and read just the section you need with get_note's section. " +
+        "search_notes ranks results and accepts \"phrases\", -exclusions and a tag filter; get_backlinks shows which notes link to a note. " +
         "Use complete_todo/add_todo for checkbox lists. move_note/rename_note update [[links]] to the note; promote_draft moves an approved draft out of staging. " +
         "Every overwrite, move and delete is saved to history: list_versions, get_version and restore_version undo mistakes. " +
         `create_note writes directly (allowed under: ${writeAllow.length ? writeAllow.join(", ") : "nowhere"}); draft_note writes to ${stagingPrefix}/ for review.`,
@@ -124,15 +125,39 @@ export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
   server.registerTool(
     "search_notes",
     {
-      description: "Case-insensitive full-text search across note contents and file names. Returns paths with snippets.",
+      description:
+        "Ranked, case-insensitive search over note contents, file names and aliases. " +
+        "q takes words (every word must appear somewhere in the note or its path, in any order), \"quoted phrases\" (matched exactly) and -words or -\"phrases\" to exclude. " +
+        "Results are ranked: file-name matches first, then aliases and headings, then how often the words appear. " +
+        "Each hit has {path, score, matched_in, snippets: [{line, heading, text}], tags}; pass a snippet's heading to get_note's section to read just that part. " +
+        "Use tag to keep only notes with a tag (frontmatter tags or inline #tags; 'npc' also matches 'npc/villain'); q may be empty with a tag.",
       inputSchema: z.object({
-        q: z.string().min(1).describe("Text to search for."),
+        q: z.string().optional().describe("Words, \"quoted phrases\" and -exclusions, e.g. 'mill \"red door\" -draft'. Optional when tag is given."),
+        tag: z.string().optional().describe("Only notes with this tag, with or without '#', e.g. 'npc'."),
         limit: z.number().int().min(1).max(200).optional().describe("Max hits (default 50)."),
         folder: z.string().optional().describe("Only search under this folder."),
       }),
       annotations: { readOnlyHint: true },
     },
-    async ({ q, limit, folder }) => run(() => vault.search(q, limit ?? 50, folder ?? "")),
+    async ({ q, tag, limit, folder }) => run(() => vault.search(q ?? "", limit ?? 50, folder ?? "", tag)),
+  );
+
+  server.registerTool(
+    "get_backlinks",
+    {
+      description:
+        "Notes that link to a note: [[wikilinks]] (any form Obsidian resolves: bare name, path, relative, with #heading or |alias), ![[embeds]] and markdown links. " +
+        "Returns {path, exists, linking_notes, total_links, backlinks: [{path, count, links: [{line, heading, link, context}]}]}. " +
+        "Works for a note that doesn't exist yet (shows links waiting for it). " +
+        "With include_unlinked, also returns unlinked_mentions: notes that name the note (file name or an alias) as plain text without linking it.",
+      inputSchema: z.object({
+        path: z.string().describe("Vault-relative path of the note, e.g. 'Degrees of Horror/NPC Wildcards/Nina.md'."),
+        include_unlinked: z.boolean().optional().describe("Also list plain-text mentions that aren't links (default false)."),
+        folder: z.string().optional().describe("Only look for links in notes under this folder."),
+      }),
+      annotations: { readOnlyHint: true },
+    },
+    async ({ path, include_unlinked, folder }) => run(() => vault.backlinks(path, { unlinked: include_unlinked ?? false, folder })),
   );
 
   server.registerTool(

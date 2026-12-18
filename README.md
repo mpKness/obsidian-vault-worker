@@ -19,7 +19,8 @@ Obsidian (Android) ─┘
 | `get_note(path, section?)` | Read one note → `{path, etag, content}`, or just one heading's section |
 | `get_note_outline(path)` | Frontmatter and headings (with line numbers and section sizes), no body |
 | `batch_get_notes(paths[≤50])` | Read up to 50 notes → `[{path, etag, content}]` |
-| `search_notes(q, folder?, limit?)` | Case-insensitive search over contents and file names |
+| `search_notes(q?, tag?, folder?, limit?)` | Ranked search over contents, file names and aliases. Words (all must match), `"phrases"`, `-exclusions`, and a tag filter. Hits carry line-numbered snippets with their heading |
+| `get_backlinks(path, include_unlinked?, folder?)` | Notes linking to a note (`[[wikilinks]]`, embeds, markdown links) with line, heading and context; optionally plain-text mentions of its name or aliases |
 | `create_note(path, content, overwrite?, if_match?)` | Write a whole note. Create-only unless `overwrite` |
 | `draft_note(path, content, overwrite?, if_match?)` | Same, but into `_Staging/` for review |
 | `update_note(path, mode, content, target?, if_match?)` | Edit part of a note: `replace_section`, `append_section`, `prepend`, `append` |
@@ -188,7 +189,7 @@ app signed into your account, phone included.
 ## Limits
 
 On the free Workers plan a request can make 1,000 calls to R2, so `search_notes`
-reads at most 900 notes per call and says so if the vault is bigger (pass
+and `get_backlinks` read at most 900 notes per call and says so if the vault is bigger (pass
 `folder` to narrow it). If the vault outgrows that, the $5/month plan lifts it.
 
 ## Tests
@@ -199,7 +200,8 @@ npm test
 
 Tests run inside the Workers runtime against local R2 buckets
 (`@cloudflare/vitest-plugin`). `test/markdown.test.ts` covers the section and
-frontmatter parser, `test/links.test.ts` the wikilink resolver used by moves, and
+frontmatter parser, `test/links.test.ts` the wikilink resolver used by moves, `test/search.test.ts`
+query parsing, ranking, tags and link extraction, and
 `test/tools.test.ts` makes real MCP calls to every tool.
 
 ## Local testing by hand
