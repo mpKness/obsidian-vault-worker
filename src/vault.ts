@@ -35,6 +35,9 @@ export interface VaultConfig {
   templatesDir: string;
 }
 
+/** How many of the newest session notes get_campaign_state lists in brief mode. */
+const BRIEF_RECENT_SESSIONS = 5;
+
 export class VaultError extends Error {}
 
 /** A write was refused because the note changed since the caller read it. */
@@ -883,7 +886,7 @@ export class Vault {
     return { ...written, template: tpl.path, title: title?.trim() || null };
   }
 
-  async campaignState() {
+  async campaignState(opts: { brief?: boolean } = {}) {
     const root = this.cfg.campaignRoot;
     const warnings: string[] = [];
 
@@ -902,7 +905,7 @@ export class Vault {
       const h1 = headings(doc.body).find((h) => h.level === 1);
       if (/\{\{[^}]+\}\}/.test(n.content)) warnings.push(`${rel}: has unfilled template placeholders ({{…}})`);
       if (strayFrontmatter(doc.body)) warnings.push(`${rel}: has frontmatter-looking text in the body (possible doubled YAML block)`);
-      return { ...n, frontmatter, title: h1?.text ?? null, body: doc.body };
+      return { ...n, frontmatter, title: h1?.text ?? null, body: doc.body, headings: headings(doc.body) };
     };
 
     const [dashboard, todo] = await Promise.all([readNote(`${root}/Dashboard.md`), readNote(`${root}/TODO.md`)]);
@@ -939,6 +942,7 @@ export class Vault {
           status: (n.frontmatter.status as string) ?? null,
           etag: n.etag,
           content: n.content,
+          headings: n.headings,
         };
       })
       .sort((a, b) => (a.number ?? -1) - (b.number ?? -1) || a.path.localeCompare(b.path));
@@ -976,11 +980,42 @@ export class Vault {
       folderSummary("NPC Wildcards"),
     ]);
 
+    if (opts.brief) {
+      const bytes = (text: string) => new TextEncoder().encode(text).length;
+      const card = (n: { path: string; title: string | null; frontmatter: Record<string, unknown> }) => {
+        const status = n.frontmatter.status;
+        return { path: n.path, title: n.title, ...(status !== undefined && status !== null && status !== "" ? { status } : {}) };
+      };
+      return {
+        brief: true,
+        dashboard: dashboard && { path: dashboard.path, etag: dashboard.etag, bytes: bytes(dashboard.content), frontmatter: dashboard.frontmatter },
+        todo: todo && { path: todo.path, etag: todo.etag, open_count: openItems.length, open_items: openItems },
+        latest_session: latest && {
+          path: latest.path,
+          number: latest.number,
+          title: latest.title,
+          status: latest.status,
+          etag: latest.etag,
+          bytes: bytes(latest.content),
+          headings: latest.headings.map((h) => ({ level: h.level, text: h.text })),
+        },
+        session_count: sessions.length,
+        recent_sessions: sessions.slice(-BRIEF_RECENT_SESSIONS).map(({ content: _c, etag: _e, headings: _h, ...s }) => s),
+        player_wildcards: player_wildcards.map((n) => {
+          const player = n.frontmatter.player;
+          return { ...card(n), ...(player !== undefined && player !== null && player !== "" ? { player } : {}) };
+        }),
+        plots: plots.map(card),
+        npc_wildcards: npc_wildcards.map(card),
+        warnings: [...new Set(warnings)],
+      };
+    }
+
     return {
       dashboard: dashboard && { path: dashboard.path, etag: dashboard.etag, frontmatter: dashboard.frontmatter, content: dashboard.content },
       todo: todo && { path: todo.path, etag: todo.etag, open_items: openItems, content: todo.content },
       latest_session: latest && { path: latest.path, number: latest.number, title: latest.title, status: latest.status, etag: latest.etag, content: latest.content },
-      sessions: sessions.map(({ content: _c, etag: _e, ...s }) => s),
+      sessions: sessions.map(({ content: _c, etag: _e, headings: _h, ...s }) => s),
       player_wildcards,
       plots,
       npc_wildcards,

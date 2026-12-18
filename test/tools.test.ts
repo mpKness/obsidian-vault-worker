@@ -357,10 +357,51 @@ describe("get_campaign_state", () => {
     expect(w).toMatch(/Willie Greenhorn.md: has unfilled template placeholders/);
   });
 
+  it("brief mode leaves out note bodies but keeps the essentials", async () => {
+    await put(`${ROOT}/Dashboard.md`, "---\ncurrent_session: 7\n---\n\n# Dashboard\n\nA long dashboard body.\n");
+    await put(`${ROOT}/TODO.md`, "# TODO\n\n## Prep\n\n- [ ] Stat the ghoul\n- [x] Old\n");
+    for (let n = 1; n <= 7; n++) {
+      await put(`${ROOT}/Session Notes/Session ${n}.md`, `---\nsession: ${n}\nstatus: done\n---\n\n# Session ${n}\n\n## Recap\n\nSecret recap ${n}.\n\n## Log\n\n- stuff\n`);
+    }
+    await put(`${ROOT}/Player Wildcards/Willie.md`, "---\nplayer: Sara\nrank: Novice\n---\n\n# Willie\n");
+    await put(`${ROOT}/Plots/Voodoo.md`, "---\nstatus: active\nhooks: lots\n---\n\n# Voodoo\n");
+    await put(`${ROOT}/NPC Wildcards/Nina.md`, "# Nina\n\n{{unfilled}}\n");
+
+    const { data, text } = await call("get_campaign_state", { brief: true });
+    expect(data.brief).toBe(true);
+    expect(text).not.toContain("Secret recap");
+    expect(text).not.toContain("A long dashboard body");
+    expect(data.dashboard).toMatchObject({ path: `${ROOT}/Dashboard.md`, frontmatter: { current_session: 7 } });
+    expect(data.dashboard.content).toBeUndefined();
+    expect(data.todo).toMatchObject({ open_count: 1, open_items: [{ section: "Prep", item: "Stat the ghoul" }] });
+    expect(data.todo.content).toBeUndefined();
+    expect(data.latest_session).toMatchObject({ number: 7, status: "done" });
+    expect(data.latest_session.etag).toMatch(/^[0-9a-f]{32}$/);
+    expect(data.latest_session.headings).toEqual([
+      { level: 1, text: "Session 7" },
+      { level: 2, text: "Recap" },
+      { level: 2, text: "Log" },
+    ]);
+    expect(data.session_count).toBe(7);
+    expect(data.recent_sessions.map((s: any) => s.number)).toEqual([3, 4, 5, 6, 7]);
+    expect(data.player_wildcards).toEqual([{ path: `${ROOT}/Player Wildcards/Willie.md`, title: "Willie", player: "Sara" }]);
+    expect(data.plots).toEqual([{ path: `${ROOT}/Plots/Voodoo.md`, title: "Voodoo", status: "active" }]);
+    expect(data.npc_wildcards).toEqual([{ path: `${ROOT}/NPC Wildcards/Nina.md`, title: "Nina" }]);
+    expect(data.warnings.join("\n")).toMatch(/Nina.md: has unfilled template placeholders/);
+
+    const full = await call("get_campaign_state", { brief: false });
+    expect(full.data.latest_session.content).toContain("Secret recap 7");
+    expect(full.data.sessions).toHaveLength(7);
+    expect(full.data.sessions[0].headings).toBeUndefined();
+  });
+
   it("copes with an empty vault", async () => {
     const { data, isError } = await call("get_campaign_state");
     expect(isError).toBe(false);
     expect(data.latest_session).toBeNull();
+    const brief = await call("get_campaign_state", { brief: true });
+    expect(brief.isError).toBe(false);
+    expect(brief.data).toMatchObject({ dashboard: null, todo: null, latest_session: null, session_count: 0, recent_sessions: [] });
     expect(data.warnings).toEqual(expect.arrayContaining([`${ROOT}/Dashboard.md not found`]));
   });
 });

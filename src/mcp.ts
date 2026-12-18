@@ -279,11 +279,15 @@ export function buildServer(vault: Vault, opts: ServerOptions, audit?: AuditLog)
       description:
         "One-call snapshot of the campaign: Dashboard and TODO (full content, plus open TODO items), the newest session note in full, " +
         "every session note (number/title/status, from both session folders), the Player Wildcards, Plots and NPC Wildcards with their frontmatter, " +
-        "and warnings (duplicate session notes, Dashboard out of date, unfilled {{placeholders}}, doubled YAML). Read-only.",
-      inputSchema: z.object({}),
+        "and warnings (duplicate session notes, Dashboard out of date, unfilled {{placeholders}}, doubled YAML). Read-only. " +
+        "Pass brief: true for a compact version with no note bodies: Dashboard frontmatter, open TODO items, the newest session's headings (read a section with get_note), " +
+        "the 5 newest sessions plus a total count, name/status (and player for PCs) for each wildcard and plot, and the same warnings.",
+      inputSchema: z.object({
+        brief: z.boolean().optional().describe("true returns the compact summary without note contents. Default false."),
+      }),
       annotations: { readOnlyHint: true },
     },
-    async () => run(() => vault.campaignState()),
+    async ({ brief }) => run(() => vault.campaignState({ brief })),
   );
 
   server.registerTool(
