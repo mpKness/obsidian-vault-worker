@@ -26,7 +26,7 @@ Obsidian (Android) ─┘
 | `update_note(path, mode, content, target?, if_match?)` | Edit part of a note: `replace_section`, `append_section`, `prepend`, `append` |
 | `set_frontmatter_key(path, key, value, if_match?)` | Set one frontmatter key (`null` deletes) |
 | `create_session_from_template(session_number, title?, date?)` | New session note from `Templates/Session.md.md` |
-| `get_campaign_state()` | Dashboard, TODO, newest session, PCs/plots/NPCs, and warnings in one call |
+| `get_campaign_state(brief?)` | Dashboard, TODO, newest session, PCs/plots/NPCs, and warnings in one call; `brief: true` drops note bodies (newest session's headings, 5 newest sessions, name/status per wildcard and plot) |
 | `complete_todo(item, done?, path?, section?, if_match?)` | Check (or uncheck) one `- [ ]` item, matched by its text; defaults to the campaign `TODO.md` |
 | `add_todo(items[], path?, section?, if_match?)` | Add unchecked items after the last item in a section |
 | `list_versions(path, limit?)` | Saved earlier versions of a note, newest first |
