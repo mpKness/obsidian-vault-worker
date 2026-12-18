@@ -18,7 +18,8 @@ import {
   strayFrontmatter,
   summarizeEdit,
 } from "./markdown";
-import { LINK_UNSAFE, LinkResolver, rewriteLinks, stripExt } from "./links";
+import { extractLinks, LINK_UNSAFE, LinkResolver, rewriteLinks, stripExt } from "./links";
+import { aliasesOf, analyze, hasTag, matchNote, type NoteText, parseQuery, plainMentions, tagsOf } from "./search";
 
 export interface VaultConfig {
   bucket: R2Bucket;
@@ -230,42 +231,135 @@ export class Vault {
     };
   }
 
-  async search(q: string, limit = 50, folder = "") {
-    const needle = q.trim().toLowerCase();
-    if (!needle) throw new VaultError("missing q");
-    limit = Math.min(Math.max(1, Math.floor(limit) || 50), 200);
-
-    const all = await this.list(folder);
-    const candidates = all.slice(0, MAX_SEARCH_READS);
-    const hits: { path: string; snippet: string }[] = [];
-
-    for (let i = 0; i < candidates.length && hits.length < limit; i += SEARCH_CONCURRENCY) {
+  /** Read `paths` (up to MAX_SEARCH_READS) a batch at a time, calling `fn` on each note's text. */
+  private async scan<T>(paths: string[], fn: (rel: string, text: string) => T | null): Promise<{ results: T[]; scanned: number }> {
+    const candidates = paths.slice(0, MAX_SEARCH_READS);
+    const results: T[] = [];
+    for (let i = 0; i < candidates.length; i += SEARCH_CONCURRENCY) {
       const batch = candidates.slice(i, i + SEARCH_CONCURRENCY);
-      const results = await Promise.all(
+      const found = await Promise.all(
         batch.map(async (rel) => {
           const obj = await this.cfg.bucket.get(this.key(rel));
           if (!obj || obj.size > this.cfg.maxFileBytes) return null;
-          const text = await obj.text();
-          const idx = text.toLowerCase().indexOf(needle);
-          if (idx >= 0) {
-            const start = Math.max(0, idx - 120);
-            const snippet = text.slice(start, idx + needle.length + 120).replace(/\s+/g, " ").trim();
-            return { path: rel, snippet: (start > 0 ? "…" : "") + snippet };
-          }
-          if (rel.toLowerCase().includes(needle)) return { path: rel, snippet: "(matched file name)" };
-          return null;
+          return fn(rel, await obj.text());
         }),
       );
-      for (const r of results) if (r && hits.length < limit) hits.push(r);
+      for (const r of found) if (r !== null) results.push(r);
     }
+    return { results, scanned: candidates.length };
+  }
+
+  private scanWarning(total: number, scanned: number) {
+    return total > scanned ? { warning: `vault has ${total} notes; only the first ${scanned} were read. Narrow with folder.` } : {};
+  }
+
+  /**
+   * Ranked full-text search. `q` takes words (all must appear, in any order),
+   * "quoted phrases" and -excluded words. `tag` keeps only notes with that tag
+   * (frontmatter or inline, nested tags included); `q` may be empty when a tag
+   * is given.
+   */
+  async search(q: string, limit = 50, folder = "", tag?: string) {
+    const query = parseQuery(q ?? "");
+    const wantTag = tag?.trim().replace(/^#/, "") || undefined;
+    if (!query.terms.length && !wantTag) {
+      throw new VaultError(query.exclude.length ? "q needs at least one word to look for, not only -excluded ones (or pass tag)" : "missing q");
+    }
+    limit = Math.min(Math.max(1, Math.floor(limit) || 50), 200);
+
+    const all = await this.list(folder);
+    const { results, scanned } = await this.scan(all, (rel, text) => {
+      // Cheap pre-check before parsing the note.
+      const lower = text.toLowerCase();
+      const relLower = rel.toLowerCase();
+      if (query.terms.some((t) => !lower.includes(t) && !relLower.includes(t))) return null;
+      if (wantTag && !lower.includes(wantTag.toLowerCase())) return null;
+      const n = analyze(text);
+      const tags = tagsOf(n);
+      if (wantTag && !hasTag(tags, wantTag)) return null;
+      const m = matchNote(rel, text, n, query);
+      if (!m) return null;
+      return { path: rel, ...m, ...(tags.length ? { tags } : {}) };
+    });
+    results.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
 
     return {
-      q,
-      count: hits.length,
-      hits,
-      ...(all.length > candidates.length
-        ? { warning: `vault has ${all.length} notes; only the first ${candidates.length} were searched. Narrow with folder.` }
-        : {}),
+      q: q ?? "",
+      ...(wantTag ? { tag: wantTag } : {}),
+      total_matches: results.length,
+      count: Math.min(results.length, limit),
+      hits: results.slice(0, limit),
+      ...this.scanWarning(all.length, scanned),
+    };
+  }
+
+  /**
+   * Notes that link to `path` ([[wikilinks]], ![[embeds]] and markdown links,
+   * resolved the way Obsidian does), with the line and heading of each link.
+   * Works for a note that doesn't exist yet too (links waiting for it).
+   * With `unlinked`, also lists notes that mention its name or an alias as
+   * plain text without linking.
+   */
+  async backlinks(path: string, opts: { unlinked?: boolean; folder?: string } = {}) {
+    const target = cleanPath(path);
+    requireMarkdown(target);
+    this.checkRead(target);
+    const [notes, note] = await Promise.all([this.list(""), this.tryGet(target)]);
+    const resolver = new LinkResolver(note || notes.includes(target) ? notes : [...notes, target]);
+    const name = stripExt(target).split("/").pop()!;
+    const aliases = note ? aliasesOf(analyze(note.content)) : [];
+    const names = [name, ...aliases];
+    const needles = names.map((s) => s.toLowerCase());
+    const encoded = encodeURIComponent(name).toLowerCase();
+
+    const folder = opts.folder ? folderOf(opts.folder) : "";
+    const pool = notes.filter((n) => n !== target && (!folder || n === folder || n.startsWith(folder + "/")));
+    const MAX_PER_NOTE = 10;
+    const { results, scanned } = await this.scan(pool, (rel, text) => {
+      const lower = text.toLowerCase();
+      if (!lower.includes(name.toLowerCase()) && !lower.includes(encoded) && !(opts.unlinked && needles.some((s) => lower.includes(s)))) {
+        return null;
+      }
+      let n: NoteText | null = null;
+      const lazy = () => (n ??= analyze(text));
+      const links = extractLinks(text)
+        .filter((l) => l.linkpath && resolver.resolve(l.linkpath, rel) === target)
+        .map((l) => {
+          const a = lazy();
+          return {
+            line: l.line,
+            heading: l.line <= a.frontmatterLines ? "(frontmatter)" : a.heading[l.line - 1],
+            link: l.raw,
+            ...(l.embed ? { embed: true } : {}),
+            context: a.lines[l.line - 1].replace(/\s+/g, " ").trim().slice(0, 300),
+          };
+        });
+      const mentions = opts.unlinked && !links.length ? plainMentions(lazy(), names) : [];
+      if (!links.length && !mentions.length) return null;
+      return { path: rel, links, mentions };
+    });
+
+    const linked = results.filter((r) => r.links.length).sort((a, b) => a.path.localeCompare(b.path));
+    const backlinks = linked.map((r) => ({
+      path: r.path,
+      count: r.links.length,
+      links: r.links.slice(0, MAX_PER_NOTE),
+    }));
+    const unlinked = results
+      .filter((r) => r.mentions.length)
+      .sort((a, b) => a.path.localeCompare(b.path))
+      .map((r) => ({ path: r.path, count: r.mentions.length, mentions: r.mentions.slice(0, 5) }));
+
+    return {
+      path: target,
+      exists: !!note,
+      ...(aliases.length ? { aliases } : {}),
+      notes_scanned: scanned,
+      linking_notes: backlinks.length,
+      total_links: linked.reduce((s, r) => s + r.links.length, 0),
+      backlinks,
+      ...(opts.unlinked ? { unlinked_mentions: unlinked } : {}),
+      ...this.scanWarning(pool.length, scanned),
     };
   }
 

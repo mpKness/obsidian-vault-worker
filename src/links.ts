@@ -129,3 +129,65 @@ export function rewriteLinks(
   });
   return { content: lines.join("\n"), count };
 }
+
+export interface FoundLink {
+  /** 1-based line in the file. */
+  line: number;
+  /** The link as written, e.g. "[[Nina#Stats|her]]" or "[her](Nina.md)". */
+  raw: string;
+  /** Target path or name, without #heading or alias. */
+  linkpath: string;
+  /** "#Heading" or "#^block", or "". */
+  sub: string;
+  embed: boolean;
+  kind: "wikilink" | "markdown";
+}
+
+// An inline code span (skipped), a wikilink/embed, or a markdown link/embed.
+const ANY_LINK = /(`+)[^`]*?\1|(!?)\[\[([^[\]\n]+?)\]\]|(!?)\[[^\]\n]*\]\(\s*(<[^>\n]*>|[^)\s]+)(?:\s+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
+
+/**
+ * Every [[wikilink]], ![[embed]] and markdown link to a local file in
+ * `content`, skipping code. Links in frontmatter (Obsidian properties like
+ * `related: "[[Nina]]"`) are included. URLs (anything with a scheme) are not.
+ */
+export function extractLinks(content: string): FoundLink[] {
+  const out: FoundLink[] = [];
+  let fence: string | null = null;
+  content
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .forEach((text, i) => {
+      const f = text.match(FENCE);
+      if (fence) {
+        if (f && f[1][0] === fence[0] && f[1].length >= fence.length && text.trim() === f[1]) fence = null;
+        return;
+      }
+      if (f) {
+        fence = f[1];
+        return;
+      }
+      if (!text.includes("[")) return;
+      for (const m of text.matchAll(ANY_LINK)) {
+        if (m[1]) continue;
+        if (m[3] !== undefined) {
+          const pipe = m[3].search(/\\?\|/);
+          const target = pipe >= 0 ? m[3].slice(0, pipe) : m[3];
+          const hash = target.indexOf("#");
+          const linkpath = (hash >= 0 ? target.slice(0, hash) : target).trim();
+          out.push({ line: i + 1, raw: m[0], linkpath, sub: hash >= 0 ? target.slice(hash).trim() : "", embed: m[2] === "!", kind: "wikilink" });
+        } else {
+          let url = m[5].replace(/^<|>$/g, "");
+          if (/^[a-z][a-z0-9+.-]*:/i.test(url) || url.startsWith("//")) continue;
+          const hash = url.indexOf("#");
+          const sub = hash >= 0 ? url.slice(hash) : "";
+          url = hash >= 0 ? url.slice(0, hash) : url;
+          try {
+            url = decodeURIComponent(url);
+          } catch {}
+          out.push({ line: i + 1, raw: m[0], linkpath: url.trim(), sub, embed: m[4] === "!", kind: "markdown" });
+        }
+      }
+    });
+  return out;
+}
