@@ -50,7 +50,7 @@ export interface ServerOptions {
 export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
   const { writeAllow, stagingPrefix, campaignRoot, templatesDir } = opts;
   const server = new McpServer(
-    { name: "obsidian-vault", version: "2.2.0" },
+    { name: "obsidian-vault", version: "2.3.0" },
     {
       instructions:
         "Tools for Michael's Obsidian vault of tabletop RPG notes (Savage Worlds campaign under '" +
@@ -61,7 +61,8 @@ export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
         "Edit workflow: read with get_note (it returns an etag), then edit with update_note or set_frontmatter_key passing if_match=<etag>. " +
         "Prefer update_note over rewriting whole notes. On a conflict error, merge into the returned current content and retry with the new etag. " +
         "For long notes, call get_note_outline first and read just the section you need with get_note's section. " +
-        "Use complete_todo/add_todo for checkbox lists. Every overwrite is saved to history: list_versions, get_version and restore_version undo mistakes. " +
+        "Use complete_todo/add_todo for checkbox lists. move_note/rename_note update [[links]] to the note; promote_draft moves an approved draft out of staging. " +
+        "Every overwrite, move and delete is saved to history: list_versions, get_version and restore_version undo mistakes. " +
         `create_note writes directly (allowed under: ${writeAllow.length ? writeAllow.join(", ") : "nowhere"}); draft_note writes to ${stagingPrefix}/ for review.`,
     },
   );
@@ -321,6 +322,95 @@ export function buildServer(vault: Vault, opts: ServerOptions): McpServer {
       annotations: { destructiveHint: true },
     },
     async ({ path, version, if_match }) => run(() => vault.restoreVersion(path, version, if_match)),
+  );
+
+  const UPDATE_LINKS =
+    "Rewrite [[wikilinks]] and ![[embeds]] in other notes that point at the old path, the way Obsidian does when you rename in the app. " +
+    "Headings, block refs and aliases are kept; a bare [[Name]] stays a bare name when the new name is unique, otherwise it becomes the full path. " +
+    "Each changed note is saved to history first. Markdown-style [text](path.md) links aren't updated.";
+  const MOVE_RETURNS =
+    "Returns {from, to, etag, replaced_existing, source_saved_as, links: {notes_scanned, updated: [{path, links}], failed?, ...}}. " +
+    "A copy of the note is saved to history under its old path, so restore_version on the old path can undo the move.";
+  const MOVE_ARGS = {
+    if_match: IF_MATCH,
+    overwrite: z
+      .boolean()
+      .optional()
+      .describe("Replace a note already at the destination. Its current content is saved to history first. Default false: an existing destination is an error."),
+    target_if_match: z.string().optional().describe("With overwrite: the etag of the note at the destination, so you only replace the version you read."),
+  };
+
+  server.registerTool(
+    "move_note",
+    {
+      description:
+        "Move a note to a new path (another folder, a new name, or both). Fails without changing anything if the destination exists (unless overwrite), " +
+        "if a note there differs only in letter case, or if the note changed since you read it. " +
+        MOVE_RETURNS,
+      inputSchema: z.object({
+        from: z.string().describe("Current vault-relative path."),
+        to: z.string().describe("New vault-relative path ending in .md."),
+        update_links: z.boolean().optional().describe(UPDATE_LINKS + " Default true."),
+        ...MOVE_ARGS,
+      }),
+      annotations: { destructiveHint: true },
+    },
+    async ({ from, to, update_links, if_match, overwrite, target_if_match }) =>
+      run(() => vault.move(from, to, { updateLinks: update_links ?? true, ifMatch: if_match, overwrite, targetIfMatch: target_if_match })),
+  );
+
+  server.registerTool(
+    "rename_note",
+    {
+      description: "Rename a note in place (same folder). Same rules as move_note. " + MOVE_RETURNS,
+      inputSchema: z.object({
+        path: z.string().describe("Current vault-relative path."),
+        new_name: z.string().describe("New file name, e.g. 'Nina Blackwood' or 'Nina Blackwood.md'. No folders."),
+        update_links: z.boolean().optional().describe(UPDATE_LINKS + " Default true."),
+        ...MOVE_ARGS,
+      }),
+      annotations: { destructiveHint: true },
+    },
+    async ({ path, new_name, update_links, if_match, overwrite, target_if_match }) =>
+      run(() => vault.rename(path, new_name, { updateLinks: update_links ?? true, ifMatch: if_match, overwrite, targetIfMatch: target_if_match })),
+  );
+
+  server.registerTool(
+    "promote_draft",
+    {
+      description:
+        `Move a reviewed draft out of ${stagingPrefix}/ into the vault. By default it goes to the path it was drafted for ` +
+        `(${stagingPrefix}/NPCs/Nina.md → NPCs/Nina.md); pass \`to\` to put it somewhere else. Same overwrite/if_match rules as move_note. ` +
+        "Only promote a draft Michael has approved. " +
+        MOVE_RETURNS,
+      inputSchema: z.object({
+        path: z.string().describe(`The draft, with or without the ${stagingPrefix}/ prefix, e.g. 'NPCs/Nina.md'.`),
+        to: z.string().optional().describe("Destination vault path. Default: the draft's path without the staging prefix."),
+        update_links: z
+          .boolean()
+          .optional()
+          .describe(UPDATE_LINKS + ` Default false (links to a draft's ${stagingPrefix}/ path are rare, and a bare [[Name]] already resolves once it's promoted).`),
+        ...MOVE_ARGS,
+      }),
+      annotations: { destructiveHint: true },
+    },
+    async ({ path, to, update_links, if_match, overwrite, target_if_match }) =>
+      run(() => vault.promoteDraft(path, to, { updateLinks: update_links ?? false, ifMatch: if_match, overwrite, targetIfMatch: target_if_match })),
+  );
+
+  server.registerTool(
+    "delete_note",
+    {
+      description:
+        "Delete a note. Its content is saved to history first, so restore_version(path, 'latest') brings it back. " +
+        "Links to it in other notes are left as they are. Only delete when Michael asked for it. Returns {path, deleted, saved_as}.",
+      inputSchema: z.object({
+        path: z.string().describe("Vault-relative path."),
+        if_match: IF_MATCH,
+      }),
+      annotations: { destructiveHint: true },
+    },
+    async ({ path, if_match }) => run(() => vault.delete(path, if_match)),
   );
 
   return server;

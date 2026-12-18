@@ -18,6 +18,7 @@ import {
   strayFrontmatter,
   summarizeEdit,
 } from "./markdown";
+import { LINK_UNSAFE, LinkResolver, rewriteLinks, stripExt } from "./links";
 
 export interface VaultConfig {
   bucket: R2Bucket;
@@ -50,6 +51,22 @@ const MD_EXT = /\.(md|markdown)$/i;
 const MAX_SEARCH_READS = 900;
 const SEARCH_CONCURRENCY = 25;
 const CONTENT_TYPE = { contentType: "text/markdown; charset=utf-8" };
+// Link updates after a move read every note and write the ones that change
+// (two calls each: the note and its history copy), so keep both under the
+// 1,000-call budget with room for the move itself.
+const MAX_LINK_SCAN_READS = 750;
+const MAX_LINK_REWRITES = 60;
+
+export interface MoveOptions {
+  /** Etag of the note being moved. */
+  ifMatch?: string;
+  /** Replace a note already at the destination (its content is saved to history first). */
+  overwrite?: boolean;
+  /** Etag of the note at the destination, when overwriting. */
+  targetIfMatch?: string;
+  /** Rewrite [[wikilinks]] that point at the old path. */
+  updateLinks?: boolean;
+}
 
 /** Normalize a vault-relative path and reject anything that could escape the vault. */
 export function cleanPath(raw: string): string {
@@ -321,11 +338,7 @@ export class Vault {
         { path: rel, etag: cur?.etag ?? null, content: cur?.content ?? null },
       );
     }
-    let backedUp: string | undefined;
-    if (existing && this.cfg.history) {
-      backedUp = `${rel}@${new Date().toISOString()}`;
-      await this.cfg.history.put(backedUp, existing.content, { httpMetadata: CONTENT_TYPE });
-    }
+    const backedUp = existing ? await this.saveVersion(rel, existing.content) : undefined;
     return { path: rel, created: !existing, etag: put.etag, ...(backedUp ? { previous_version_saved_as: backedUp } : {}) };
   }
 
@@ -411,6 +424,14 @@ export class Vault {
   // -------------------------------------------------------------------------
   // History
 
+  /** Save `content` to history as the previous version of `rel`. Returns the history key, or undefined with no history bucket. */
+  private async saveVersion(rel: string, content: string): Promise<string | undefined> {
+    if (!this.cfg.history) return undefined;
+    const key = `${rel}@${new Date().toISOString()}`;
+    await this.cfg.history.put(key, content, { httpMetadata: CONTENT_TYPE });
+    return key;
+  }
+
   private historyBucket(): R2Bucket {
     if (!this.cfg.history) throw new VaultError("version history isn't enabled (no HISTORY bucket is bound to this Worker)");
     return this.cfg.history;
@@ -485,6 +506,201 @@ export class Vault {
     }
     const written = await this.commit(rel, v.content, existing);
     return { ...written, changed: true, restored_from: v.version };
+  }
+
+  // -------------------------------------------------------------------------
+  // Move, rename, delete, promote
+
+  async move(from: string, to: string, opts: MoveOptions = {}) {
+    const src = cleanPath(from);
+    requireMarkdown(src);
+    this.checkRead(src);
+    this.checkWrite(src);
+    const dst = cleanPath(to);
+    requireMarkdown(dst);
+    this.checkWrite(dst);
+    return this.relocate(src, dst, { updateLinks: true, ...opts });
+  }
+
+  async rename(path: string, newName: string, opts: MoveOptions = {}) {
+    const name = (newName ?? "").trim();
+    if (!name) throw new VaultError("missing new_name");
+    if (/[\\/]/.test(name)) throw new VaultError("new_name is a file name only, without folders. Use move_note to change folders.");
+    const src = cleanPath(path);
+    const folder = src.includes("/") ? src.slice(0, src.lastIndexOf("/") + 1) : "";
+    return this.move(src, folder + (MD_EXT.test(name) ? name : `${name}.md`), opts);
+  }
+
+  /** Move a draft out of the staging folder into the vault. */
+  async promoteDraft(path: string, to: string | undefined, opts: MoveOptions = {}) {
+    const staging = this.cfg.stagingPrefix;
+    const inStaging = (p: string) => p === staging || p.startsWith(staging + "/");
+    const given = cleanPath(path);
+    const src = inStaging(given) ? given : cleanPath(`${staging}/${given}`);
+    requireMarkdown(src);
+    this.checkRead(src);
+    const dst = cleanPath(to?.trim() ? to : src.slice(staging.length + 1));
+    if (!dst || inStaging(dst)) throw new VaultError(`the destination must be outside ${staging}/`);
+    requireMarkdown(dst);
+    this.checkWrite(dst);
+    return this.relocate(src, dst, { updateLinks: false, ...opts });
+  }
+
+  /** Delete a note. Its content is saved to history first, so restore_version can bring it back. */
+  async delete(path: string, ifMatch?: string) {
+    const cur = await this.readForEdit(path, ifMatch);
+    if (!this.cfg.history) throw new VaultError("deleting is disabled because version history isn't enabled (no HISTORY bucket), so a delete couldn't be undone");
+    const savedAs = (await this.saveVersion(cur.path, cur.content))!;
+    const head = await this.cfg.bucket.head(this.key(cur.path));
+    if (!head) return { path: cur.path, deleted: false, note: "the note was already gone", saved_as: savedAs };
+    if (head.etag !== cur.etag) {
+      const now = await this.tryGet(cur.path);
+      throw new ConflictError(`${cur.path} changed while it was being deleted. Nothing was deleted.`, {
+        path: cur.path,
+        etag: now?.etag ?? null,
+        content: now?.content ?? null,
+      });
+    }
+    await this.cfg.bucket.delete(this.key(cur.path));
+    return { path: cur.path, deleted: true, saved_as: savedAs, undo: `restore_version with path '${cur.path}' and version 'latest'` };
+  }
+
+  private async relocate(src: string, dst: string, opts: MoveOptions) {
+    if (src === dst) throw new VaultError("the note is already at that path");
+    const fileName = dst.split("/").pop()!;
+    if (LINK_UNSAFE.test(fileName)) throw new VaultError("file names can't contain [ ] | # or ^ (they break [[links]] in Obsidian)");
+
+    const cur = await this.tryGet(src);
+    if (!cur) throw new VaultError(`not found: ${src}`);
+    const want = normEtag(opts.ifMatch);
+    if (want && want !== cur.etag) {
+      throw new ConflictError(
+        `${src} changed since you read it (etag ${cur.etag}, you sent ${want}). Nothing was moved.`,
+        { path: src, etag: cur.etag, content: cur.content },
+      );
+    }
+
+    // The vault as it is before the move: every note for link updates,
+    // otherwise just the destination folder (for the letter-case check).
+    const dstFolder = dst.includes("/") ? dst.slice(0, dst.lastIndexOf("/")) : "";
+    const notes = opts.updateLinks ? await this.list("") : await this.list(dstFolder);
+    // Phones and laptops usually have case-insensitive file systems, where these would collide.
+    const clash = notes.find((n) => n !== dst && n !== src && n.toLowerCase() === dst.toLowerCase());
+    if (clash) throw new VaultError(`${clash} already exists and differs from ${dst} only in letter case. Nothing was moved.`);
+
+    const existing = await this.tryGet(dst);
+    const targetWant = normEtag(opts.targetIfMatch);
+    if (existing) {
+      if (!opts.overwrite) {
+        throw new ConflictError(
+          `${dst} already exists. Nothing was moved. To replace it, pass overwrite: true (and target_if_match with its etag); its current content is saved to history first.`,
+          { path: dst, etag: existing.etag, content: null },
+        );
+      }
+      if (!this.cfg.history) throw new VaultError(`${dst} already exists, and replacing it is disabled because version history isn't enabled (no HISTORY bucket)`);
+      if (targetWant && targetWant !== existing.etag) {
+        throw new ConflictError(
+          `${dst} changed since you read it (etag ${existing.etag}, you sent ${targetWant}). Nothing was moved.`,
+          { path: dst, etag: existing.etag, content: existing.content },
+        );
+      }
+    } else if (targetWant) {
+      throw new ConflictError(`${dst} doesn't exist, so target_if_match can't match. Nothing was moved.`, { path: dst, etag: null, content: null });
+    }
+
+    let before: LinkResolver | undefined;
+    let after: LinkResolver | undefined;
+    let content = cur.content;
+    let selfLinks = 0;
+    if (opts.updateLinks) {
+      const afterNotes = notes.filter((n) => n !== src && n !== dst).concat(dst);
+      before = new LinkResolver(notes.includes(src) ? notes : notes.concat(src));
+      after = new LinkResolver(afterNotes);
+      const r = rewriteLinks(content, src, src, dst, before, after);
+      content = r.content;
+      selfLinks = r.count;
+    }
+    this.checkSize(content);
+
+    // Write the destination (saving any note it replaces), keep a copy of the
+    // source under its old path, then remove the source if it hasn't changed.
+    const written = await this.commit(dst, content, existing);
+    const sourceSavedAs = await this.saveVersion(src, cur.content);
+    const head = await this.cfg.bucket.head(this.key(src));
+    const warnings: string[] = [];
+    if (head && head.etag !== cur.etag) {
+      warnings.push(`${src} changed during the move, so it was left in place; ${dst} has the version you read. Compare the two.`);
+    } else if (head) {
+      await this.cfg.bucket.delete(this.key(src));
+    }
+
+    const result: Record<string, unknown> = {
+      from: src,
+      to: dst,
+      etag: written.etag,
+      replaced_existing: !!existing,
+      ...(written.previous_version_saved_as ? { replaced_version_saved_as: written.previous_version_saved_as } : {}),
+      ...(sourceSavedAs ? { source_saved_as: sourceSavedAs } : {}),
+    };
+    if (opts.updateLinks) {
+      const links = await this.updateBacklinks(notes, src, dst, before!, after!);
+      if (selfLinks) links.updated.unshift({ path: dst, links: selfLinks });
+      result.links = links;
+    } else {
+      result.links = "not updated (update_links was off)";
+    }
+    if (warnings.length) result.warnings = warnings;
+    return result;
+  }
+
+  /** Rewrite links to `src` in every other note so they point at `dst`. */
+  private async updateBacklinks(notes: string[], src: string, dst: string, before: LinkResolver, after: LinkResolver) {
+    const updated: { path: string; links: number }[] = [];
+    const failed: { path: string; error: string }[] = [];
+    const notWritable: string[] = [];
+    const overLimit: string[] = [];
+    const needle = stripExt(src).split("/").pop()!.toLowerCase();
+
+    const all = notes.filter((n) => n !== src && n !== dst);
+    const candidates = all.slice(0, MAX_LINK_SCAN_READS);
+    for (let i = 0; i < candidates.length; i += SEARCH_CONCURRENCY) {
+      const batch = candidates.slice(i, i + SEARCH_CONCURRENCY);
+      const found = await Promise.all(
+        batch.map(async (rel) => {
+          const obj = await this.cfg.bucket.get(this.key(rel));
+          if (!obj || obj.size > this.cfg.maxFileBytes) return null;
+          const text = await obj.text();
+          if (!text.includes("[[") || !text.toLowerCase().includes(needle)) return null;
+          const r = rewriteLinks(text, rel, src, dst, before, after);
+          return r.count ? { rel, etag: obj.etag, text, next: r.content, count: r.count } : null;
+        }),
+      );
+      for (const f of found) {
+        if (!f) continue;
+        if (!under(f.rel, this.cfg.writeAllow) || this.cfg.writeAllow.length === 0) notWritable.push(f.rel);
+        else if (updated.length >= MAX_LINK_REWRITES) overLimit.push(f.rel);
+        else {
+          try {
+            this.checkSize(f.next);
+            await this.commit(f.rel, f.next, { etag: f.etag, content: f.text });
+            updated.push({ path: f.rel, links: f.count });
+          } catch (e) {
+            failed.push({ path: f.rel, error: e instanceof Error ? e.message : String(e) });
+          }
+        }
+      }
+    }
+
+    return {
+      notes_scanned: candidates.length,
+      updated,
+      ...(failed.length ? { failed } : {}),
+      ...(notWritable.length ? { not_updated_outside_write_folders: notWritable } : {}),
+      ...(overLimit.length ? { not_updated_over_limit: overLimit } : {}),
+      ...(all.length > candidates.length
+        ? { warning: `vault has ${all.length} notes; only the first ${candidates.length} were checked for links` }
+        : {}),
+    };
   }
 
   async setFrontmatter(path: string, key: string, value: JsonValue, ifMatch?: string) {
