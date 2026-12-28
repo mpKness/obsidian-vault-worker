@@ -7,5 +7,6 @@
     { "binding": "VAULT", "bucket_name": "obsidian-vault" },
     { "binding": "HISTORY", "bucket_name": "obsidian-vault-history" }
   ],
-  "vars": { "PUBLIC_URL": "http://localhost:8799", "ALLOWED_GITHUB_IDS": "1", "WRITE_ALLOW_PREFIXES": "*", "STAGING_PREFIX": "_Staging" }
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "test" }],
+  "vars": { "GITHUB_CLIENT_ID": "test-client", "GITHUB_CLIENT_SECRET": "test-secret", "PUBLIC_URL": "http://localhost:8799", "ALLOWED_GITHUB_IDS": "1", "WRITE_ALLOW_PREFIXES": "*", "STAGING_PREFIX": "_Staging" }
 }
