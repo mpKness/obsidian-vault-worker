@@ -104,7 +104,31 @@ looks like:
   history bucket for the `audit/` prefix, e.g.
   `npx wrangler r2 bucket lifecycle add obsidian-vault-history audit-90d audit/ --expire-days 90`.
 
+## Web UI
+
+`https://vault-mcp.michaelkness.com/` shows the vault in a browser. Sign in with
+the same GitHub account that Claude connections use. It's read-only.
+
+| Page | What it shows |
+|------|---------------|
+| `/` | `Dashboard.md`, the newest session, open to-dos, and the warnings from `get_campaign_state` |
+| `/characters` | Cards for `Player Wildcards`, `NPC Wildcards` and `Extras` (grouped by subfolder) |
+| `/plots`, `/sessions` | Plot threads by status; sessions newest first |
+| `/world` | Everything else in the campaign folder: locations, clubs, handouts, … |
+| `/notes`, `/note/<path>` | Every note in the vault, and one note with its contents list and the notes that link to it |
+| `/search?q=…&tag=…` | The same search as `search_notes` |
+
+- Pages are built from the vault on every request, so they're as fresh as the last sync.
+  Cards read a note's frontmatter, the `**Key:** value` lines in its opening callout, and its stat table.
+- Wikilinks, callouts, checkboxes and tags render as in Obsidian. A link to a note that
+  doesn't exist is dotted and searches for the name instead. HTML in notes shows as text,
+  and images show as links.
+- Sign-ins (and refused ones) go in the audit log as `(web sign-in)`; page views don't.
+
 ## Security
+
+- The web UI keeps you signed in for 30 days with an `HttpOnly` cookie. Only a hash of it
+  is stored (in `OAUTH_KV` under `web_session:`), and the allowlist is checked on every page.
 
 - `/mcp` needs an OAuth access token. Claude gets one by sending you through a
   consent page and a GitHub login. Only the GitHub user ids in `ALLOWED_GITHUB_IDS`
@@ -157,7 +181,7 @@ npx wrangler secret put GITHUB_CLIENT_SECRET
 npx wrangler deploy
 ```
 
-`https://vault-mcp.michaelkness.com/` should now show a short "Obsidian vault MCP server" page.
+`https://vault-mcp.michaelkness.com/` should now show a page with a *Sign in with GitHub* button.
 (To use the `workers.dev` URL instead, delete `routes` from `wrangler.jsonc` and set `PUBLIC_URL` to that URL.)
 
 ### 5. Sync the vault with Remotely Save
@@ -232,7 +256,8 @@ Tests run inside the Workers runtime against local R2 buckets
 (`@cloudflare/vitest-plugin`). `test/markdown.test.ts` covers the section and
 frontmatter parser, `test/links.test.ts` the wikilink resolver used by moves, `test/search.test.ts`
 query parsing, ranking, tags and link extraction, and
-`test/tools.test.ts` makes real MCP calls to every tool.
+`test/tools.test.ts` makes real MCP calls to every tool. `test/web.test.ts` covers the web UI:
+sign-in, access checks, rendering and each page.
 
 ## Local testing by hand
 

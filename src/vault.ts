@@ -179,6 +179,12 @@ export class Vault {
     return { path: rel, etag: obj.etag, content: await obj.text() };
   }
 
+  /** Read many notes, for pages that summarize whole folders. Skips notes that vanished or are too large. */
+  async readMany(paths: string[]): Promise<{ path: string; content: string }[]> {
+    const allowed = paths.filter((p) => MD_EXT.test(p) && under(p, this.cfg.readAllow));
+    return (await this.scan(allowed, (path, content) => ({ path, content }))).results;
+  }
+
   private async tryGet(rel: string) {
     try {
       return await this.get(rel);
@@ -831,7 +837,8 @@ export class Vault {
   // -------------------------------------------------------------------------
   // Campaign tools
 
-  private sessionFolders(): string[] {
+  /** Folders that hold session notes. */
+  sessionFolders(): string[] {
     const root = this.cfg.campaignRoot;
     return [`${root}/Session Notes`, "Session Notes"];
   }
